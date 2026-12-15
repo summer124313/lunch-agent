@@ -18,7 +18,7 @@
 
 **记住：模型只负责“说”要调用工具，真正执行的是 `agent.py` 里的 Python 代码。**
 
-当前版本是 v1：先跑 `test_apis.py`（v0 的单层测试），再开网页。
+当前版本是 v1：有 7 条离线测试兜底（见“测试与验收”），改完代码先跑测试。
 
 ## 文件说明
 
@@ -28,9 +28,30 @@
 | `agent.py` | Agent 循环：调 MiMo、执行工具 |
 | `tools.py` | `web_search()` + 工具说明书 |
 | `test_apis.py` | 单独测试两个 API |
+| `tests/test_agent_loop.py` | 离线测试（7 条，不联网、不花钱） |
 | `.env` | 你的两个 key（不要发给别人） |
 | `run.bat` | 双击启动网页 |
 | `test.bat` | 双击测试 API |
+
+## 测试与验收
+
+改完代码，按「先离线、后联网」的顺序验证：
+
+### 1. 离线测试（免费、不联网，约 2 秒）
+
+```powershell
+& "C:\Users\Tdsheep\anaconda3\python.exe" -m pytest -q
+```
+
+预期 `7 passed`。测试用假函数替换了 `agent.call_mimo` 和 `agent.web_search`，不会发真实请求、不消耗额度，覆盖主链路和各类兜底分支。**每次改完代码先跑它。**&#8203;
+
+### 2. 真实冒烟（消耗少量额度，需要 `.env`）
+
+```powershell
+& "C:\Users\Tdsheep\anaconda3\python.exe" test_apis.py
+```
+
+或双击 `test.bat`。看到 MiMo 回复“连接成功”、搜索返回结果，说明两个 key 和网络正常。只在改 prompt、换模型、改接口地址或首次部署时跑。
 
 ## 第一次运行
 
