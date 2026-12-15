@@ -2,6 +2,7 @@
 
 import json
 import os
+import time
 import uuid
 from datetime import date
 from pathlib import Path
@@ -27,6 +28,9 @@ TRUNCATED_HINT = "这次回答太长被截断了，没法给出完整结果。�
 class TruncatedResponse(RuntimeError):
     """模型回复因长度上限被截断（finish_reason == "length"）。"""
 
+MAX_ATTEMPTS = 3             # 首次 + 最多重试 2 次
+BACKOFF_SECONDS = 1.0        # 退避基数：第 1 次等 1 秒，第 2 次等 2 秒
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 SYSTEM_PROMPT = """你是一个午餐推荐助手，任务是帮用户快速决定今天中午吃什么。
 
 今天是：{today}
@@ -59,6 +63,32 @@ def build_system_prompt(city: str, area: str) -> str:
 def _is_placeholder(key: str) -> bool:
     return not key or key.startswith("your_")
 
+def _post_mimo(payload: dict):
+    """发送一次请求；遇到 429/5xx/网络异常按退避重试，其余错误直接抛出。"""
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            response = requests.post(
+                f"{MIMO_BASE_URL}/chat/completions",
+                headers={
+                    "api-key": MIMO_API_KEY,
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+                timeout=60,
+            )
+        except requests.RequestException as exc:
+            error = RuntimeError(f"连接 MiMo 失败：{exc.__class__.__name__}")
+        else:
+            if response.status_code == 200:
+                return response
+            detail = response.text[:300].replace("\n", " ")
+            error = RuntimeError(f"MiMo 返回 HTTP {response.status_code}：{detail}")
+            if response.status_code not in RETRYABLE_STATUS:
+                raise error
+        if attempt < MAX_ATTEMPTS:
+            time.sleep(BACKOFF_SECONDS * (2 ** (attempt - 1)))
+    raise error  # 循环至少跑一次，这里 error 一定有值
+
 
 def call_mimo(messages: list[dict], tools: list[dict] | None = None) -> dict:
     """调用 MiMo，返回 choices[0].message（一个字典）。"""
@@ -77,18 +107,8 @@ def call_mimo(messages: list[dict], tools: list[dict] | None = None) -> dict:
     if tools:
         payload["tools"] = tools
 
-    try:
-        response = requests.post(
-            f"{MIMO_BASE_URL}/chat/completions",
-            headers={
-                "api-key": MIMO_API_KEY,
-                "Content-Type": "application/json",
-            },
-            json=payload,
-            timeout=60,
-        )
-    except requests.RequestException as exc:
-        raise RuntimeError(f"连接 MiMo 失败：{exc.__class__.__name__}") from exc
+    response = _post_mimo(payload)
+
 
     if response.status_code != 200:
         detail = response.text[:300].replace("\n", " ")

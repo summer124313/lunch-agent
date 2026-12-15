@@ -43,7 +43,7 @@
 & "C:\Users\Tdsheep\anaconda3\python.exe" -m pytest -q
 ```
 
-预期 `11 passed`。测试用假函数替换了 `agent.call_mimo` 和 `agent.web_search`，不会发真实请求、不消耗额度，覆盖主链路和各类兜底分支。**每次改完代码先跑它。**&#8203;
+预期 `11 passed`。测试用假函数替换了 `agent.call_mimo` 和 `agent.web_search`，不会发真实请求、不消耗额度，覆盖主链路和各类兜底分支。**每次改完代码先跑它。**
 
 ### 2. 真实冒烟（消耗少量额度，需要 `.env`）
 
