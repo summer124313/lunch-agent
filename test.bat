@@ -1,0 +1,6 @@
+@echo off
+chcp 65001 >nul
+set PYTHONUTF8=1
+cd /d "%~dp0"
+"C:\Users\Tdsheep\anaconda3\python.exe" test_apis.py
+pause

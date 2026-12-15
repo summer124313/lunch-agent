@@ -1,0 +1,117 @@
+# 🍜 午餐推荐助手
+
+一个最小的 Agent 示例：
+
+- 大脑：小米 MiMo `mimo-v2.6-flash`
+- 工具：DeepSeek 网页搜索
+- 界面：Streamlit
+- 语言：Python
+
+## 它是怎么工作的
+
+1. 你在网页里输入“国贸，50 块，不吃辣”。
+2. 程序把聊天记录和“搜索工具说明书”一起发给 MiMo。
+3. MiMo 如果觉得需要真实店铺信息，会返回一个 tool call。
+4. 程序执行 `web_search()`，把搜索结果交回给 MiMo。
+5. MiMo 根据结果写出 3 个推荐。
+6. 如果它还想搜，就继续循环，最多 4 轮。
+
+**记住：模型只负责“说”要调用工具，真正执行的是 `agent.py` 里的 Python 代码。**
+
+当前版本是 v1：先跑 `test_apis.py`（v0 的单层测试），再开网页。
+
+## 文件说明
+
+| 文件 | 作用 |
+|---|---|
+| `app.py` | Streamlit 网页界面 |
+| `agent.py` | Agent 循环：调 MiMo、执行工具 |
+| `tools.py` | `web_search()` + 工具说明书 |
+| `test_apis.py` | 单独测试两个 API |
+| `.env` | 你的两个 key（不要发给别人） |
+| `run.bat` | 双击启动网页 |
+| `test.bat` | 双击测试 API |
+
+## 第一次运行
+
+### 1. 填 key
+
+用记事本打开 `.env`：
+
+```powershell
+notepad .env
+```
+
+填入：
+
+```env
+MIMO_API_KEY=你的 MiMo key
+DEEPSEEK_API_KEY=你的 DeepSeek key
+```
+
+注意：
+
+- MiMo 的请求头是 `api-key`，DeepSeek 的是 `Authorization: Bearer`，两个 key 不要混。
+- 如果你用的是 MiMo 的 Token Plan，`MIMO_BASE_URL` 可能不是默认地址，按控制台给的地址改。
+- 改完 `.env` 要重启 Streamlit 才会生效。
+
+### 2. 测试两个 API
+
+双击 `test.bat`，或者在 PowerShell 里运行：
+
+```powershell
+& "C:\Users\Tdsheep\anaconda3\python.exe" test_apis.py
+```
+
+先看到 MiMo 回复“连接成功”，再看到搜索返回几条结果，说明两个 key 都通了。
+
+### 3. 启动网页
+
+双击 `run.bat`，或者在 PowerShell 里运行：
+
+```powershell
+& "C:\Users\Tdsheep\anaconda3\python.exe" -m streamlit run app.py
+```
+
+浏览器会自动打开 `http://localhost:8501`。
+
+> 你机器上的 `python` 命令指向 Windows 商店别名，直接敲 `python` 可能没反应；所以这里用了 Anaconda 的完整路径。如果你的路径不同，改 `run.bat` 和 `test.bat` 里的路径即可。
+
+## 怎么用
+
+1. 左侧填“城市”和“商圈/地标”。
+2. 在底部输入预算、口味、忌口。
+3. 等几秒，助手会先搜索，再给 3 个推荐。
+4. 点“查看搜索过程”可以看到它搜了什么。
+
+## 常见问题
+
+**提示“没有找到有效的 MIMO_API_KEY”**
+`.env` 没填，或者文件和 `app.py` 不在同一个目录。
+
+**MiMo 返回 401**
+key 不对，或者 key 和接口地址不匹配。先用你之前能跑通的 curl 对照一下。
+
+**搜索返回 401/403**
+DeepSeek key 不对，或者没有搜索权限。
+
+**MiMo 一直不调用搜索**
+检查 system prompt 和工具说明里的 `description`；也可以把问题问得更具体，例如“国贸附近人均 50 的店”。
+
+**页面能开，但回答很慢**
+搜索 + 两轮模型调用需要时间；先看“查看搜索过程”里是不是搜了太多次。
+
+**修改代码后页面没变化**
+Streamlit 一般会自动重载；如果没有，按 `Ctrl+C` 停掉，再运行一次 `run.bat`。
+
+## 隐私与费用
+
+- 你输入的位置、预算、口味会发给 MiMo 和 DeepSeek 搜索。
+- 两个 API 都可能计费，先用小问题测试。
+- `.env` 里有 key，不要提交到 Git，也不要截图发人。
+
+## 下一版
+
+- 加“使用我的位置”按钮：浏览器定位 + 地图 API 反查城市。
+- 记住用户偏好（预算、忌口）。
+- 加天气、距离、排队情况。
