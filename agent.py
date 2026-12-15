@@ -20,6 +20,13 @@ MIMO_BASE_URL = (
 ).rstrip("/")
 MIMO_MODEL = os.getenv("MIMO_MODEL", "mimo-v2.6-flash").strip() or "mimo-v2.6-flash"
 
+MAX_COMPLETION_TOKENS = 2048  # 1024 对“3 个候选 + 理由”偏紧，答案容易写一半被截断
+TRUNCATED_HINT = "这次回答太长被截断了，没法给出完整结果。请把问题缩小一点（比如只说预算和口味），我再帮你推荐。"
+
+
+class TruncatedResponse(RuntimeError):
+    """模型回复因长度上限被截断（finish_reason == "length"）。"""
+
 SYSTEM_PROMPT = """你是一个午餐推荐助手，任务是帮用户快速决定今天中午吃什么。
 
 今天是：{today}
@@ -61,7 +68,7 @@ def call_mimo(messages: list[dict], tools: list[dict] | None = None) -> dict:
     payload = {
         "model": MIMO_MODEL,
         "messages": messages,
-        "max_completion_tokens": 1024,
+        "max_completion_tokens": MAX_COMPLETION_TOKENS,
         "temperature": 1.0,
         "top_p": 0.95,
         "stream": False,
@@ -89,13 +96,17 @@ def call_mimo(messages: list[dict], tools: list[dict] | None = None) -> dict:
 
     try:
         data = response.json()
-        message = data["choices"][0]["message"]
+        choice = data["choices"][0]
+        message = choice["message"]
     except (ValueError, KeyError, IndexError, TypeError) as exc:
         raise RuntimeError("MiMo 返回的数据格式不对，请检查接口地址和模型名。") from exc
 
     if not isinstance(message, dict):
         raise RuntimeError("MiMo 返回的 message 格式不对。")
+    if choice.get("finish_reason") == "length":
+        raise TruncatedResponse(TRUNCATED_HINT)
     return message
+
 
 
 def run_agent(
@@ -116,7 +127,10 @@ def run_agent(
     area_text = _clean(area)
 
     for _ in range(max_steps):
-        message = call_mimo(messages, tools=[SEARCH_TOOL])
+        try:
+            message = call_mimo(messages, tools=[SEARCH_TOOL])
+        except TruncatedResponse:
+            return TRUNCATED_HINT, trace
         tool_calls = message.get("tool_calls") or []
         if not isinstance(tool_calls, list):
             tool_calls = []
@@ -193,6 +207,8 @@ def run_agent(
     try:
         final_message = call_mimo(messages, tools=None)
         answer = (final_message.get("content") or "").strip()
+    except TruncatedResponse:
+        answer = TRUNCATED_HINT
     except RuntimeError:
         answer = ""
     if not answer:
