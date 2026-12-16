@@ -1,0 +1,296 @@
+"""批量评测器测试：用假 runner 跑完整流程，不联网、不花钱。"""
+
+import json
+
+import pytest
+
+from agent import AgentError
+from evals.run_eval import (
+    build_summary,
+    format_failed,
+    format_summary,
+    main,
+    run_all,
+    run_case,
+    save_report,
+    select_cases,
+)
+from evals.scoring import FAILURE_LABELS
+
+
+def make_case(case_id, category="标准推荐"):
+    return {
+        "id": case_id,
+        "category": category,
+        "city": "北京",
+        "area": "国贸",
+        "messages": [{"role": "user", "content": "午饭吃什么"}],
+        "expect": {
+            "search": "required",
+            "max_searches": 3,
+            "answer_groups": [{"name": "首选结论", "any": ["最推荐", "首选"]}],
+        },
+    }
+
+
+def make_trace(searches=1, llm_calls=2, search_ms=100, llm_ms=200):
+    events = []
+    for index in range(searches):
+        events.append(
+            {
+                "type": "tool",
+                "step": index + 1,
+                "name": "web_search",
+                "query": "北京 国贸 午饭",
+                "result": "以下是网页搜索结果：A 店人均 45 元",
+                "duration_ms": search_ms,
+                "ok": True,
+            }
+        )
+    for index in range(llm_calls):
+        events.append(
+            {
+                "type": "llm",
+                "step": index + 1,
+                "duration_ms": llm_ms,
+                "ok": True,
+                "finish_reason": "stop",
+                "usage": {"total_tokens": 100},
+            }
+        )
+    return events
+
+
+def make_result(
+    case_id,
+    category,
+    passed,
+    failure_type=None,
+    searches=0,
+    llm_calls=1,
+    duration_ms=0,
+    total_tokens=0,
+    failed_checks=None,
+):
+    return {
+        "id": case_id,
+        "category": category,
+        "passed": passed,
+        "failure_type": failure_type,
+        "failure_label": FAILURE_LABELS.get(failure_type, ""),
+        "failed_checks": failed_checks or [],
+        "metrics": {
+            "successful_searches": searches,
+            "llm_calls": llm_calls,
+            "duration_ms": duration_ms,
+            "total_tokens": total_tokens,
+        },
+    }
+
+
+def test_run_case_passes_and_keeps_answer_and_trace():
+    trace = make_trace()
+    result = run_case(make_case("a"), runner=lambda case: ("今天最推荐 A 店", trace))
+
+    assert result["passed"] is True
+    assert result["answer"] == "今天最推荐 A 店"
+    assert result["error"] is None
+    assert result["metrics"]["successful_searches"] == 1
+    assert result["trace"] == trace
+
+
+def test_run_case_catches_agent_error_and_keeps_trace():
+    trace = [{"type": "llm", "step": 1, "duration_ms": 50, "ok": False, "error": "RuntimeError"}]
+
+    def runner(case):
+        raise AgentError("模型调用失败", trace)
+
+    result = run_case(make_case("a"), runner)
+
+    assert result["passed"] is False
+    assert result["error"] == "AgentError"
+    assert result["failure_type"] == "api_error"
+    assert result["answer"] == ""
+    assert result["trace"] == trace
+
+
+def test_run_case_catches_unexpected_exception():
+    def runner(case):
+        raise ValueError("boom")
+
+    result = run_case(make_case("a"), runner)
+
+    assert result["passed"] is False
+    assert result["error"] == "ValueError"
+    assert result["failure_type"] == "api_error"
+
+
+def test_run_all_continues_after_failures_and_reports_progress():
+    cases = [make_case("a"), make_case("b"), make_case("c")]
+
+    def runner(case):
+        if case["id"] == "a":
+            return "今天最推荐 A 店", make_trace()
+        if case["id"] == "b":
+            return "今天最推荐 B 店", make_trace(searches=0, llm_calls=1)
+        raise ValueError("boom")
+
+    progress = []
+    results = run_all(
+        cases,
+        runner=runner,
+        on_result=lambda index, total, result: progress.append(
+            (index, total, result["id"], result["passed"])
+        ),
+    )
+
+    assert [result["passed"] for result in results] == [True, False, False]
+    assert results[1]["failure_type"] == "missing_search"
+    assert results[2]["error"] == "ValueError"
+    assert results[2]["failure_type"] == "api_error"
+    assert progress == [(1, 3, "a", True), (2, 3, "b", False), (3, 3, "c", False)]
+
+
+def test_build_summary_aggregates_metrics_and_failures():
+    results = [
+        make_result("a", "标准推荐", True, searches=1, llm_calls=2, duration_ms=3000, total_tokens=600),
+        make_result(
+            "b", "标准推荐", False, failure_type="answer_contract",
+            searches=0, llm_calls=1, duration_ms=1500, total_tokens=300,
+        ),
+        make_result(
+            "c", "信息不足", False, failure_type="missing_search",
+            searches=0, llm_calls=1, duration_ms=1500, total_tokens=300,
+        ),
+    ]
+    summary = build_summary(results)
+
+    assert summary["total"] == 3
+    assert summary["passed"] == 1
+    assert summary["failed"] == 2
+    assert summary["pass_rate"] == 0.3333
+    assert summary["avg_searches"] == 0.33
+    assert summary["avg_llm_calls"] == 1.33
+    assert summary["avg_duration_ms"] == 2000
+    assert summary["avg_total_tokens"] == 400
+    assert summary["total_duration_ms"] == 6000
+    assert {item["type"]: item["count"] for item in summary["failure_distribution"]} == {
+        "answer_contract": 1,
+        "missing_search": 1,
+    }
+    assert summary["by_category"]["标准推荐"] == {"total": 2, "passed": 1, "pass_rate": 0.5}
+    assert summary["by_category"]["信息不足"]["passed"] == 0
+
+
+def test_build_summary_handles_empty_results():
+    summary = build_summary([])
+
+    assert summary["total"] == 0
+    assert summary["passed"] == 0
+    assert summary["pass_rate"] == 0.0
+    assert summary["avg_searches"] == 0.0
+    assert summary["avg_llm_calls"] == 0.0
+    assert summary["avg_duration_ms"] == 0
+    assert summary["avg_total_tokens"] == 0
+    assert summary["failure_distribution"] == []
+    assert summary["by_category"] == {}
+
+
+def test_select_cases_supports_ids_limit_and_order():
+    cases = [make_case("a"), make_case("b"), make_case("c")]
+
+    assert [c["id"] for c in select_cases(cases, ids=["c,a"])] == ["a", "c"]
+    assert [c["id"] for c in select_cases(cases, ids=["b"])] == ["b"]
+    assert [c["id"] for c in select_cases(cases, limit=2)] == ["a", "b"]
+    assert [c["id"] for c in select_cases(cases, ids=["b,c"], limit=1)] == ["b"]
+
+
+def test_select_cases_rejects_bad_input():
+    cases = [make_case("a")]
+
+    with pytest.raises(ValueError, match="不认识"):
+        select_cases(cases, ids=["nope"])
+    with pytest.raises(ValueError, match="正整数"):
+        select_cases(cases, limit=0)
+
+
+def test_save_report_creates_parent_and_writes_json(tmp_path):
+    target = tmp_path / "nested" / "report.json"
+    report = {"summary": {"total": 1}, "results": []}
+
+    saved = save_report(report, target)
+
+    assert saved == target
+    assert json.loads(target.read_text(encoding="utf-8")) == report
+
+
+def test_format_summary_and_failed_listing():
+    results = [
+        make_result("a", "标准推荐", True, searches=1, llm_calls=2, duration_ms=3000, total_tokens=600),
+        make_result(
+            "b", "标准推荐", False, failure_type="answer_contract",
+            duration_ms=1500, total_tokens=300,
+            failed_checks=[{"name": "回答要求：提到缺点", "detail": "未命中任何关键词"}],
+        ),
+        make_result(
+            "c", "信息不足", False, failure_type="missing_search",
+            duration_ms=1500, total_tokens=300,
+            failed_checks=[{"name": "search_required", "detail": "成功搜索 0 次"}],
+        ),
+    ]
+    summary = build_summary(results)
+
+    summary_text = format_summary(summary)
+    assert "通过 1 条" in summary_text
+    assert "33.3%" in summary_text
+    assert "平均成功搜索：0.33 次/条" in summary_text
+    assert "该搜没搜（missing_search）：1 条" in summary_text
+    assert "标准推荐：1/2" in summary_text
+
+    failed_text = format_failed(results)
+    assert "未通过案例：" in failed_text
+    assert "b（标准推荐）回答缺必要内容：回答要求：提到缺点（未命中任何关键词）" in failed_text
+    assert "c（信息不足）该搜没搜" in failed_text
+    assert "a（标准推荐）" not in failed_text
+
+    assert format_failed([{"passed": True}]) == "未通过案例：无"
+
+
+def test_main_runs_offline_with_injected_runner(tmp_path, capsys):
+    output = tmp_path / "report.json"
+    trace = make_trace()
+
+    def runner(case):
+        return "今天最推荐 A 店，人均 45 元，缺点是饭点要排队。", trace
+
+    exit_code = main(["--limit", "1", "--output", str(output)], runner=runner)
+
+    assert exit_code == 0
+    printed = capsys.readouterr().out
+    assert "开始评测：共 1 条" in printed
+    assert "[1/1] std_guomao_budget 通过" in printed
+    assert "通过率 100.0%" in printed
+    assert "未通过案例：无" in printed
+
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["summary"]["total"] == 1
+    assert report["summary"]["passed"] == 1
+    assert report["selection"] == {"case": [], "limit": 1}
+    assert report["results"][0]["id"] == "std_guomao_budget"
+    assert report["results"][0]["passed"] is True
+    assert report["results"][0]["trace"] == trace
+
+
+def test_main_rejects_unknown_case_id(tmp_path, capsys):
+    output = tmp_path / "report.json"
+    called = []
+
+    exit_code = main(
+        ["--case", "no_such_case", "--output", str(output)],
+        runner=lambda case: called.append(case),
+    )
+
+    assert exit_code == 2
+    assert "no_such_case" in capsys.readouterr().out
+    assert called == []
+    assert not output.exists()

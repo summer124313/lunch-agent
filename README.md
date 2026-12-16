@@ -18,7 +18,7 @@
 
 **记住：模型只负责“说”要调用工具，真正执行的是 `agent.py` 里的 Python 代码。**
 
-当前版本是 v1：有 42 条离线测试兜底（见“测试与验收”），改完代码先跑测试。
+当前版本是 v1：有 54 条离线测试兜底（见“测试与验收”），改完代码先跑测试。
 
 ## 文件说明
 
@@ -28,9 +28,10 @@
 | `agent.py` | Agent 循环：调 MiMo、执行工具 |
 | `tools.py` | `web_search()` + 工具说明书 |
 | `test_apis.py` | 单独测试两个 API |
-| `tests/` | 离线测试（42 条，不联网、不花钱） |
+| `tests/` | 离线测试（54 条，不联网、不花钱） |
 | `evals/cases.json` | 冻结评测集：19 条“考卷”（输入 + 判分规则） |
 | `evals/scoring.py` | 规则打分器：判定单条结果的通过情况、失败类型与指标 |
+| `evals/run_eval.py` | 批量评测器：逐条跑、汇总成绩单、保存报告 |
 | `.env` | 你的两个 key（不要发给别人） |
 | `run.bat` | 双击启动网页 |
 | `test.bat` | 双击测试 API |
@@ -45,7 +46,7 @@
 & "C:\Users\Tdsheep\anaconda3\python.exe" -m pytest -q
 ```
 
-预期 `42 passed`。测试用假函数替换了 `agent.call_mimo` 和 `agent.web_search`，不会发真实请求、不消耗额度，覆盖主链路和各类兜底分支，以及评测集格式和打分规则。**每次改完代码先跑它。**
+预期 `54 passed`。测试用假函数替换了 `agent.call_mimo` 和 `agent.web_search`，不会发真实请求、不消耗额度，覆盖主链路和各类兜底分支，以及评测集格式、打分规则和批量评测器。**每次改完代码先跑它。**
 
 ### 2. 真实冒烟（消耗少量额度，需要 `.env`）
 
@@ -62,7 +63,22 @@
 - **行为**：该不该搜、搜了几次、有没有接口失败或被截断（从 trace 里读，客观确定）。
 - **回答契约**：是否给出首选结论、是否提到缺点/价格/忌口等（按关键词组判定）。
 
-不判具体店名——搜索结果会随时间变化，冻住店名只会让评测天天“冤死”。`evals/scoring.py` 是阅卷规则，只做规则判定，不调用额外模型、不花钱。批量跑分和汇总报告在 3.2 接上。
+不判具体店名——搜索结果会随时间变化，冻住店名只会让评测天天“冤死”。`evals/scoring.py` 是阅卷规则，只做规则判定，不调用额外模型、不花钱；`evals/run_eval.py` 是批量跑分器。
+
+真实跑全量（19 条，会调用真实 API、消耗少量额度，需要几分钟）：
+
+```powershell
+& "C:\Users\Tdsheep\anaconda3\python.exe" evals\run_eval.py
+```
+
+想先冒烟，只跑 1 条或前 3 条：
+
+```powershell
+& "C:\Users\Tdsheep\anaconda3\python.exe" evals\run_eval.py --case std_guomao_budget
+& "C:\Users\Tdsheep\anaconda3\python.exe" evals\run_eval.py --limit 3
+```
+
+跑完终端会打印每条通过情况，以及通过率、平均成功搜索次数、平均模型调用、平均耗时、平均 tokens、失败分布和分场景通过。完整报告自动保存到 `evals/reports/eval_<时间>.json`（该目录已加入 `.gitignore`，不进版本库）。
 
 ## 第一次运行
 
