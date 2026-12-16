@@ -163,25 +163,29 @@ def test_max_steps_forces_final_answer_without_tools(monkeypatch):
     assert "已经查到的信息" in calls[2]["messages"][-1]["content"]
 
 
-def test_wrapup_failure_returns_fallback_but_keeps_trace(monkeypatch):
+def test_wrapup_failure_raises_agent_error_with_trace(monkeypatch):
     def fake_mimo(messages, tools=None):
         if tools:                           # 搜索阶段：一直要求搜索
             return {"role": "assistant", "content": None, "tool_calls": [{
                 "id": "call_1", "type": "function",
                 "function": {"name": "web_search", "arguments": '{"query": "北京 国贸 午饭"}'},
             }]},{}
-        raise RuntimeError("模拟收尾调用失败")   # 收尾那次（tools=None）直接失败
+        raise RuntimeError("模拟收尾调用失败：secret-detail")   # 收尾那次（tools=None）直接失败
 
     monkeypatch.setattr(agent, "call_mimo", fake_mimo)
     monkeypatch.setattr(agent, "web_search", lambda query, count=5: "结果")
 
-    answer, trace = agent.run_agent(
-        [{"role": "user", "content": "午饭"}], city="北京", area="国贸", max_steps=1
-    )
+    with pytest.raises(agent.AgentError) as exc_info:
+        agent.run_agent(
+            [{"role": "user", "content": "午饭"}], city="北京", area="国贸", max_steps=1
+        )
 
-    assert "信息还是不够" in answer   # v1 的“吞错”行为，2.4 会改成明确报错
-    assert len([e for e in trace if e["type"] == "tool" and e["ok"]]) == 1
-    assert trace[-1]["type"] == "llm" and trace[-1]["ok"] is False
-    assert trace[-1]["error"] == "RuntimeError"
+    exc = exc_info.value
+    assert exc.user_message == agent.FAILURE_HINT
+    assert "信息还是不够" not in exc.user_message
+    assert "secret-detail" not in exc.user_message
+    assert len([e for e in exc.trace if e["type"] == "tool" and e["ok"]]) == 1
+    assert exc.trace[-1]["type"] == "llm" and exc.trace[-1]["ok"] is False
+    assert exc.trace[-1]["error"] == "RuntimeError"
 
 

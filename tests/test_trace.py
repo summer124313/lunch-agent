@@ -1,7 +1,7 @@
 """结构化 trace：每一步（调模型 / 调工具）都留下耗时、结果和错误，能复盘、能导出 JSON。"""
 
 import json
-
+import pytest
 import agent
 
 
@@ -124,10 +124,15 @@ def test_trace_records_wrapup_failure_without_raw_message(monkeypatch):
     monkeypatch.setattr(agent, "call_mimo", fake_mimo)
     monkeypatch.setattr(agent, "web_search", lambda query, count=5: "结果")
 
-    answer, trace = agent.run_agent(
-        [{"role": "user", "content": "午饭"}], city="北京", area="国贸", max_steps=1
-    )
+    with pytest.raises(agent.AgentError) as exc_info:
+        agent.run_agent(
+            [{"role": "user", "content": "午饭"}], city="北京", area="国贸", max_steps=1
+        )
 
+    exc = exc_info.value
+    assert "信息还是不够" not in exc.user_message
+    assert "secret-detail" not in exc.user_message
+    trace = exc.trace
     assert [event["type"] for event in trace] == ["llm", "tool", "llm"]
     assert trace[-1]["ok"] is False
     assert trace[-1]["error"] == "RuntimeError"

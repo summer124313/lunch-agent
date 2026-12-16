@@ -1,10 +1,13 @@
 """Streamlit 界面：午餐推荐助手。"""
 
 import json
+import logging
 
 import streamlit as st
 
-from agent import call_mimo, run_agent, summarize_trace
+from agent import AgentError, call_mimo, run_agent, summarize_trace
+
+logger = logging.getLogger(__name__)
 
 
 st.set_page_config(
@@ -40,7 +43,9 @@ with st.sidebar:
                     )
                 st.success(message.get("content") or "连接成功")
             except Exception as exc:
-                st.error(str(exc))
+                logger.exception("测试 MiMo 连接失败")
+                st.error(f"连接失败（{exc.__class__.__name__}），详情见运行终端的日志。")
+
 
         if st.button("测试搜索"):
             from tools import web_search
@@ -79,6 +84,7 @@ if prompt:
 
     with st.chat_message("assistant"):
         answer = ""
+        trace = []
         try:
             with st.spinner("正在搜索并整理..."):
                 answer, trace = run_agent(
@@ -86,42 +92,45 @@ if prompt:
                     city=st.session_state.city,
                     area=st.session_state.area,
                 )
-
             if not answer:
                 answer = "这次没有拿到回答，请再试一次。"
             st.markdown(answer)
+        except AgentError as exc:
+            trace = exc.trace
+            st.error(exc.user_message)
+        except Exception:
+            # 原始异常只写进服务端日志（运行 streamlit 的终端），不给用户看上游原文
+            logger.exception("运行 Agent 时出现未预期的错误")
+            st.error("调用失败：服务暂时不可用，请稍后再试。")
 
-            if trace:
-                summary = summarize_trace(trace)
-                with st.expander(
-                    f"查看运行轨迹（{summary['llm_calls']} 次模型 · "
-                    f"{summary['searches']} 次搜索 · {summary['duration_ms']} ms）"
-                ):
-                    for index, item in enumerate(trace, start=1):
-                        if item["type"] == "llm":
-                            reason = item.get("finish_reason") or "-"
-                            tokens = (item.get("usage") or {}).get("total_tokens", 0)
-                            status = "成功" if item["ok"] else f"失败（{item['error']}）"
-                            st.markdown(
-                                f"**{index}. 调模型** · {item['duration_ms']} ms · "
-                                f"finish_reason=`{reason}` · tokens={tokens} · {status}"
-                            )
+        if trace:
+            summary = summarize_trace(trace)
+            with st.expander(
+                f"查看运行轨迹（{summary['llm_calls']} 次模型 · "
+                f"{summary['searches']} 次搜索 · {summary['duration_ms']} ms）"
+            ):
+                for index, item in enumerate(trace, start=1):
+                    if item["type"] == "llm":
+                        reason = item.get("finish_reason") or "-"
+                        tokens = (item.get("usage") or {}).get("total_tokens", 0)
+                        status = "成功" if item["ok"] else f"失败（{item['error']}）"
+                        st.markdown(
+                            f"**{index}. 调模型** · {item['duration_ms']} ms · "
+                            f"finish_reason=`{reason}` · tokens={tokens} · {status}"
+                        )
+                    else:
+                        title = f"**{index}. 工具 `{item['name']}`** · {item['duration_ms']} ms"
+                        if item["ok"]:
+                            st.markdown(f"{title} · 搜索词：`{item.get('query', '')}`")
+                            st.text(item["result"][:800])
                         else:
-                            title = f"**{index}. 工具 `{item['name']}`** · {item['duration_ms']} ms"
-                            if item["ok"]:
-                                st.markdown(f"{title} · 搜索词：`{item.get('query', '')}`")
-                                st.text(item["result"][:800])
-                            else:
-                                st.markdown(f"{title} · 未执行（`{item['error']}`）")
-                    st.download_button(
-                        "导出轨迹 JSON",
-                        data=json.dumps(trace, ensure_ascii=False, indent=2),
-                        file_name="trace.json",
-                        mime="application/json",
-                    )
-
-        except Exception as exc:
-            st.error(f"调用失败：{exc}")
+                            st.markdown(f"{title} · 未执行（`{item['error']}`）")
+                st.download_button(
+                    "导出轨迹 JSON",
+                    data=json.dumps(trace, ensure_ascii=False, indent=2),
+                    file_name="trace.json",
+                    mime="application/json",
+                )
 
     if answer:
         st.session_state.messages.append({"role": "assistant", "content": answer})

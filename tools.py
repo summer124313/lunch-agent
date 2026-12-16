@@ -98,8 +98,8 @@ def web_search(query: str, count: int = 5) -> str:
         return f"搜索失败：网络请求出错（{exc.__class__.__name__}）。"
 
     if response.status_code != 200:
-        detail = response.text[:200].replace("\n", " ")
-        return f"搜索失败：搜索接口返回 HTTP {response.status_code}。{detail}"
+        # 不把搜索接口的原始响应回填给模型/页面，只给一个可读的状态说明
+        return f"搜索失败：搜索接口返回 HTTP {response.status_code}，请稍后再试。"
 
     try:
         data = response.json()

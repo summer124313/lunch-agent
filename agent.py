@@ -28,6 +28,19 @@ TRUNCATED_HINT = "这次回答太长被截断了，没法给出完整结果。�
 class TruncatedResponse(RuntimeError):
     """模型回复因长度上限被截断（finish_reason == "length"）。"""
 
+
+FAILURE_HINT = "抱歉，模型服务这次调用失败了，没能拿到回答。请稍后再试；如果反复失败，请检查 .env 里的 API key 和网络。"
+
+
+class AgentError(RuntimeError):
+    """Agent 运行失败（模型接口异常等）：带一句给用户看的话，以及已经产生的 trace。"""
+
+    def __init__(self, user_message: str, trace: list[dict] | None = None):
+        super().__init__(user_message)
+        self.user_message = user_message
+        self.trace = trace or []
+
+
 MAX_ATTEMPTS = 3             # 首次 + 最多重试 2 次
 BACKOFF_SECONDS = 1.0        # 退避基数：第 1 次等 1 秒，第 2 次等 2 秒
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
@@ -183,6 +196,33 @@ def _tool_event(
         event["error"] = error
     return event
 
+def _clean_assistant_message(message: dict) -> dict:
+    """只保留标准字段回填进历史，避免把 reasoning_content 等非标准字段带回给模型接口。"""
+    cleaned = {
+        "role": message.get("role") or "assistant",
+        "content": message.get("content"),
+    }
+    raw_calls = message.get("tool_calls") or []
+    if not isinstance(raw_calls, list):
+        raw_calls = []
+    tool_calls = []
+    for call in raw_calls:
+        if not isinstance(call, dict):
+            continue
+        function = call.get("function") or {}
+        tool_calls.append(
+            {
+                "id": call.get("id") or "",
+                "type": call.get("type") or "function",
+                "function": {
+                    "name": function.get("name", ""),
+                    "arguments": function.get("arguments") or "{}",
+                },
+            }
+        )
+    if tool_calls:
+        cleaned["tool_calls"] = tool_calls
+    return cleaned
 
 def run_agent(
     user_messages: list[dict],
@@ -212,6 +252,9 @@ def run_agent(
         except TruncatedResponse:
             trace.append(_llm_event(step, started, error="TruncatedResponse"))
             return TRUNCATED_HINT, trace
+        except RuntimeError as exc:
+            trace.append(_llm_event(step, started, error=exc.__class__.__name__))
+            raise AgentError(FAILURE_HINT, trace) from exc
         trace.append(_llm_event(step, started, meta=meta))
 
         tool_calls = message.get("tool_calls") or []
@@ -225,11 +268,11 @@ def run_agent(
             return answer, trace
 
         # 把模型的“申请单”原样记进历史，tool_call_id 必须保留
-        message.setdefault("role", "assistant")
-        message.setdefault("content", None)
-        messages.append(message)
+        # 只回填标准字段（role / content / tool_calls），不把 reasoning_content 等带回去
+        clean_message = _clean_assistant_message(message)
+        messages.append(clean_message)
 
-        for call in tool_calls:
+        for call in clean_message.get("tool_calls") or []:
             call_id = call.get("id") or f"call_{uuid.uuid4().hex[:8]}"
             call["id"] = call_id  # 保证 tool 消息能对上
 
@@ -312,7 +355,7 @@ def run_agent(
         answer = TRUNCATED_HINT
     except RuntimeError as exc:
         trace.append(_llm_event(final_step, started, error=exc.__class__.__name__))
-        answer = ""
+        raise AgentError(FAILURE_HINT, trace) from exc
     else:
         trace.append(_llm_event(final_step, started, meta=meta))
         answer = (final_message.get("content") or "").strip()
