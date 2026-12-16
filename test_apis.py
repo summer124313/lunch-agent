@@ -9,7 +9,7 @@ def main() -> None:
     print("1. 测试 MiMo")
     print("=" * 50)
     try:
-        message = call_mimo(
+        message, _meta = call_mimo(
             [{"role": "user", "content": "请只回复四个字：连接成功"}]
         )
         print(message.get("content") or "(没有返回文字)")

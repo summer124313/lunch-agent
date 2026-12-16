@@ -90,8 +90,9 @@ def _post_mimo(payload: dict):
     raise error  # 循环至少跑一次，这里 error 一定有值
 
 
-def call_mimo(messages: list[dict], tools: list[dict] | None = None) -> dict:
-    """调用 MiMo，返回 choices[0].message（一个字典）。"""
+def call_mimo(messages: list[dict], tools: list[dict] | None = None) -> tuple[dict, dict]:
+    """调用 MiMo，返回（message, meta）。meta 里是 finish_reason 和 token 用量 usage。"""
+
     if _is_placeholder(MIMO_API_KEY):
         raise RuntimeError("没有找到有效的 MIMO_API_KEY，请先在 .env 里填写。")
 
@@ -125,7 +126,12 @@ def call_mimo(messages: list[dict], tools: list[dict] | None = None) -> dict:
         raise RuntimeError("MiMo 返回的 message 格式不对。")
     if choice.get("finish_reason") == "length":
         raise TruncatedResponse(TRUNCATED_HINT)
-    return message
+    usage = data.get("usage")
+    meta = {
+        "finish_reason": choice.get("finish_reason"),
+        "usage": usage if isinstance(usage, dict) else {},
+    }
+    return message, meta
 
 
 
@@ -148,7 +154,7 @@ def run_agent(
 
     for _ in range(max_steps):
         try:
-            message = call_mimo(messages, tools=[SEARCH_TOOL])
+            message, _meta = call_mimo(messages, tools=[SEARCH_TOOL])
         except TruncatedResponse:
             return TRUNCATED_HINT, trace
         tool_calls = message.get("tool_calls") or []
@@ -225,7 +231,7 @@ def run_agent(
         }
     )
     try:
-        final_message = call_mimo(messages, tools=None)
+        final_message, _meta = call_mimo(messages, tools=None)
         answer = (final_message.get("content") or "").strip()
     except TruncatedResponse:
         answer = TRUNCATED_HINT

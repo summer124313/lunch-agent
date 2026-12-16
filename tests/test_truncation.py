@@ -41,7 +41,7 @@ def test_call_mimo_accepts_normal_reply_with_bigger_budget(monkeypatch):
 
     monkeypatch.setattr(agent.requests, "post", fake_post)
 
-    message = agent.call_mimo(
+    message , meta = agent.call_mimo(
         [{"role": "user", "content": "午饭"}], tools=[agent.SEARCH_TOOL]
     )
 
@@ -70,7 +70,7 @@ def test_wrapup_truncation_is_not_disguised_as_missing_info(monkeypatch):
             return {"role": "assistant", "content": None, "tool_calls": [{
                 "id": "call_1", "type": "function",
                 "function": {"name": "web_search", "arguments": '{"query": "北京 国贸 午饭"}'},
-            }]}
+            }]},{}
         raise agent.TruncatedResponse(agent.TRUNCATED_HINT)
 
     monkeypatch.setattr(agent, "call_mimo", fake_mimo)

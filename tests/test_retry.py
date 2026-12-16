@@ -44,7 +44,7 @@ def test_transient_errors_are_retried_with_backoff(monkeypatch):
         FakeResponse(200),
     ])
 
-    message = agent.call_mimo([{"role": "user", "content": "午饭"}])
+    message, meta  = agent.call_mimo([{"role": "user", "content": "午饭"}])
 
     assert message["content"] == "推荐 A 店"
     assert len(calls) == 3
@@ -58,7 +58,7 @@ def test_network_error_is_retried(monkeypatch):
         FakeResponse(200),
     ])
 
-    message = agent.call_mimo([{"role": "user", "content": "午饭"}])
+    message, meta = agent.call_mimo([{"role": "user", "content": "午饭"}])
 
     assert message["content"] == "推荐 A 店"
     assert len(calls) == 3

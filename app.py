@@ -32,7 +32,7 @@ with st.sidebar:
         if st.button("测试 MiMo 连接"):
             try:
                 with st.spinner("正在测试..."):
-                    message = call_mimo(
+                    message, _meta = call_mimo(
                         [{"role": "user", "content": "请只回复四个字：连接成功"}]
                     )
                 st.success(message.get("content") or "连接成功")

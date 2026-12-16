@@ -17,7 +17,7 @@ def test_search_then_answer(monkeypatch):
 
     def fake_mimo(messages, tools=None):
         calls.append({"messages": list(messages), "tools": tools})
-        return replies[len(calls) - 1]
+        return replies[len(calls) - 1], {}
 
     def fake_search(query, count=5):
         searched.append(query)
@@ -67,7 +67,7 @@ def test_bad_tool_calls_are_fed_back(monkeypatch, name, arguments, expected):
 
     def fake_mimo(messages, tools=None):
         calls.append(list(messages))
-        return replies[len(calls) - 1]
+        return replies[len(calls) - 1], {}
 
     def fake_search(query, count=5):
         searched.append(query)
@@ -103,7 +103,7 @@ def test_duplicate_query_is_not_searched_twice(monkeypatch):
 
     def fake_mimo(messages, tools=None):
         calls.append(list(messages))
-        return replies[len(calls) - 1]
+        return replies[len(calls) - 1], {}
 
     def fake_search(query, count=5):
         searched.append(query)
@@ -137,8 +137,8 @@ def test_max_steps_forces_final_answer_without_tools(monkeypatch):
     def fake_mimo(messages, tools=None):
         calls.append({"messages": list(messages), "tools": tools})
         if len(calls) <= 2:
-            return ask_search(len(calls))
-        return {"role": "assistant", "content": "基于已有信息，推荐 A 店。"}
+            return ask_search(len(calls)),{}
+        return {"role": "assistant", "content": "基于已有信息，推荐 A 店。"},{}
 
     monkeypatch.setattr(agent, "call_mimo", fake_mimo)
     monkeypatch.setattr(agent, "web_search", lambda query, count=5: f"结果：{query}")
@@ -161,7 +161,7 @@ def test_wrapup_failure_returns_fallback_but_keeps_trace(monkeypatch):
             return {"role": "assistant", "content": None, "tool_calls": [{
                 "id": "call_1", "type": "function",
                 "function": {"name": "web_search", "arguments": '{"query": "北京 国贸 午饭"}'},
-            }]}
+            }]},{}
         raise RuntimeError("模拟收尾调用失败")   # 收尾那次（tools=None）直接失败
 
     monkeypatch.setattr(agent, "call_mimo", fake_mimo)
