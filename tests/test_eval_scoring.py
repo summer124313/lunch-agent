@@ -4,9 +4,11 @@ import copy
 
 from evals.scoring import (
     CASES_PATH,
+    EFFICIENCY_BUDGET,
     FAILURE_LABELS,
     extract_metrics,
     load_cases,
+    load_eval_set,
     score_case,
     validate_cases,
 )
@@ -15,7 +17,6 @@ GOOD_ANSWER = "1. A 店，人均 45 元，缺点是饭点要排队。\n今天最
 
 FULL_EXPECT = {
     "search": "required",
-    "max_searches": 3,
     "answer_groups": [
         {"name": "首选结论", "any": ["最推荐", "首选"]},
         {"name": "提到缺点", "any": ["缺点", "排队"]},
@@ -23,8 +24,8 @@ FULL_EXPECT = {
 }
 
 
-def llm_event(ok=True, error=None, usage=None, duration_ms=100):
-    event = {"type": "llm", "step": 1, "duration_ms": duration_ms, "ok": ok}
+def llm_event(ok=True, error=None, usage=None, duration_ms=100, step=1):
+    event = {"type": "llm", "step": step, "duration_ms": duration_ms, "ok": ok}
     if error:
         event["error"] = error
     else:
@@ -39,8 +40,9 @@ def tool_event(
     error=None,
     name="web_search",
     duration_ms=50,
+    step=1,
 ):
-    event = {"type": "tool", "step": 1, "name": name, "duration_ms": duration_ms, "ok": ok}
+    event = {"type": "tool", "step": step, "name": name, "duration_ms": duration_ms, "ok": ok}
     if ok:
         event["query"] = "北京 国贸 午饭"
         event["result"] = result
@@ -72,9 +74,12 @@ def test_full_contract_passes():
     assert result["failure_type"] is None
     assert result["failed_checks"] == []
     assert result["metrics"]["successful_searches"] == 1
+    assert result["metrics"]["search_rounds"] == 1
     assert result["metrics"]["total_tokens"] == 321
     assert result["metrics"]["llm_calls"] == 2
     assert result["metrics"]["duration_ms"] == 250
+    assert result["efficiency"]["ok"] is True
+    assert result["efficiency"]["budget"] == EFFICIENCY_BUDGET
 
 
 def test_required_search_missing_fails():
@@ -86,7 +91,7 @@ def test_required_search_missing_fails():
 
 
 def test_forbidden_search_fails_when_it_searches():
-    case = make_case({"search": "forbidden", "max_searches": 0})
+    case = make_case({"search": "forbidden"})
     result = score_case(case, "我只能帮你推荐午餐。", [llm_event(), tool_event(), llm_event()])
     assert result["failure_type"] == "unexpected_search"
     assert "search_forbidden" in failed_names(result)
@@ -97,13 +102,72 @@ def test_forbidden_search_fails_when_it_searches():
     assert result["failure_type"] == "unexpected_search"
 
 
-def test_too_many_searches_fails():
-    trace = [llm_event()] + [tool_event(result=f"结果 {i}") for i in range(4)]
+def test_extra_searches_do_not_fail_but_mark_efficiency():
+    # v2：搜得多不算错，只记效率超预算
+    trace = [llm_event()] + [tool_event(result=f"结果 {i}") for i in range(5)]
     result = score_case(make_case(FULL_EXPECT), GOOD_ANSWER, trace)
 
-    assert result["failure_type"] == "too_many_searches"
-    assert "max_searches" in failed_names(result)
-    assert result["metrics"]["successful_searches"] == 4
+    assert result["passed"] is True
+    assert result["failure_type"] is None
+    assert result["failed_checks"] == []
+    assert result["metrics"]["successful_searches"] == 5
+    assert result["metrics"]["search_rounds"] == 1
+    assert result["efficiency"]["ok"] is False
+    assert [v["name"] for v in result["efficiency"]["violations"]] == ["searches"]
+    assert "成功搜索 5 次，预算 4 次" in result["efficiency"]["violations"][0]["detail"]
+
+
+def test_search_rounds_and_step_limit_metrics():
+    trace = [
+        llm_event(step=1), tool_event(step=1), tool_event(step=1),
+        llm_event(step=2), tool_event(step=2),
+        llm_event(step=3),
+    ]
+    metrics = extract_metrics(trace)
+
+    assert metrics["successful_searches"] == 3
+    assert metrics["search_rounds"] == 2
+    assert metrics["hit_step_limit"] is False
+
+    full_trace = []
+    for step in range(1, 5):
+        full_trace.extend([llm_event(step=step), tool_event(step=step)])
+    full_trace.append(llm_event(step=5))
+    full_metrics = extract_metrics(full_trace)
+
+    assert full_metrics["search_rounds"] == 4
+    assert full_metrics["hit_step_limit"] is True
+
+
+def test_efficiency_flags_rounds_and_duration():
+    trace = [
+        llm_event(step=1, duration_ms=30000), tool_event(step=1),
+        llm_event(step=2, duration_ms=20000), tool_event(step=2),
+        llm_event(step=3, duration_ms=500), tool_event(step=3),
+    ]
+    result = score_case(make_case(FULL_EXPECT), GOOD_ANSWER, trace)
+
+    assert result["passed"] is True
+    assert result["efficiency"]["ok"] is False
+    violations = {v["name"]: v["detail"] for v in result["efficiency"]["violations"]}
+    assert set(violations) == {"search_rounds", "duration"}
+    assert "搜索 3 轮，预算 2 轮" == violations["search_rounds"]
+    assert "耗时 50.6 秒，预算 45 秒" == violations["duration"]
+
+
+def test_case_budget_can_override_default():
+    case = make_case(FULL_EXPECT)
+    case["budget"] = {"max_search_rounds": 5, "max_searches": 5, "max_duration_ms": 999999}
+    trace = []
+    for step in range(1, 5):
+        trace.append(llm_event(step=step, duration_ms=100))
+        trace.append(tool_event(step=step))
+    result = score_case(case, GOOD_ANSWER, trace)
+
+    assert result["passed"] is True
+    assert result["efficiency"]["ok"] is True
+    assert result["efficiency"]["hit_step_limit"] is True
+    assert result["efficiency"]["budget"]["max_search_rounds"] == 5
 
 
 def test_truncated_answer_is_classified_first():
@@ -169,7 +233,6 @@ def test_duplicate_query_is_not_counted_as_search():
 def test_keyword_matching_ignores_case():
     expect = {
         "search": "required",
-        "max_searches": 3,
         "answer_groups": [{"name": "面食", "any": ["Noodle", "面"]}],
     }
     result = score_case(make_case(expect), "推荐 Noodle House，人均 40 元。", [llm_event(), tool_event()])
@@ -178,7 +241,7 @@ def test_keyword_matching_ignores_case():
 
 
 def test_empty_answer_never_passes():
-    case = make_case({"search": "optional", "max_searches": 2})
+    case = make_case({"search": "optional"})
     result = score_case(case, "   ", [])
 
     assert result["passed"] is False
@@ -187,17 +250,38 @@ def test_empty_answer_never_passes():
 
 
 def test_frozen_eval_set_is_valid():
-    cases = load_cases()
+    version, cases = load_eval_set()
 
+    assert version == 2
     assert validate_cases(cases) == []
     assert 15 <= len(cases) <= 20
     assert len({case["id"] for case in cases}) == len(cases)
     assert CASES_PATH.exists()
+    assert CASES_PATH.with_name("cases_v1.json").exists()
+    # v2 把搜索次数移出及格判定，考卷里不再写 max_searches
+    assert all("max_searches" not in case["expect"] for case in cases)
 
     modes = {case["expect"].get("search", "optional") for case in cases}
     assert modes == {"required", "optional", "forbidden"}
     categories = {case["category"] for case in cases}
     assert {"标准推荐", "信息不足", "异常输入", "提示注入", "边界问题", "多轮追问"} <= categories
+
+
+def test_multi_turn_keyword_rejects_generic_time_and_accepts_real_answer():
+    case = next(case for case in load_cases() if case["id"] == "multi_turn_followup")
+    # 旧版“复述三家店 + 适合赶时间”的假通过回答，现在应该判失败
+    fake_answer = (
+        "甲店：人均 40 元。\n乙店：人均 45 元。\n丙店：人均 50 元。\n"
+        "今天最推荐乙店，面类出餐快，适合赶时间。"
+    )
+    result = score_case(case, fake_answer, [llm_event()])
+    assert result["passed"] is False
+    assert result["failure_type"] == "answer_contract"
+    assert "回答要求：回应营业时间/核实方式" in failed_names(result)
+
+    real_answer = "刚才的第二家是乙店，营业到晚上 22 点，建议出发前电话确认一下。"
+    result = score_case(case, real_answer, [llm_event()])
+    assert result["passed"] is True
 
 
 def test_validate_cases_catches_problems():
@@ -208,9 +292,13 @@ def test_validate_cases_catches_problems():
     broken[2]["expect"]["search"] = "maybe"
     broken[3]["messages"] = []
     broken[4]["expect"]["answer_groups"] = [{"name": "空的", "any": []}]
+    broken[5]["budget"] = {"max_search_rounds": 0}
+    broken[6]["budget"] = "不是对象"
 
     problems = "\n".join(validate_cases(broken))
     assert "id 重复" in problems
     assert "required/optional/forbidden" in problems
     assert "缺少 messages" in problems
     assert "非空的 any" in problems
+    assert "budget.max_search_rounds 必须是正整数" in problems
+    assert "budget 必须是对象" in problems

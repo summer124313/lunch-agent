@@ -7,6 +7,7 @@ import pytest
 from agent import AgentError
 from evals.run_eval import (
     build_summary,
+    format_efficiency,
     format_failed,
     format_summary,
     main,
@@ -27,7 +28,6 @@ def make_case(case_id, category="标准推荐"):
         "messages": [{"role": "user", "content": "午饭吃什么"}],
         "expect": {
             "search": "required",
-            "max_searches": 3,
             "answer_groups": [{"name": "首选结论", "any": ["最推荐", "首选"]}],
         },
     }
@@ -67,11 +67,16 @@ def make_result(
     passed,
     failure_type=None,
     searches=0,
+    search_rounds=None,
     llm_calls=1,
     duration_ms=0,
     total_tokens=0,
     failed_checks=None,
+    efficiency_ok=True,
+    efficiency_violations=None,
 ):
+    if search_rounds is None:
+        search_rounds = searches
     return {
         "id": case_id,
         "category": category,
@@ -81,9 +86,15 @@ def make_result(
         "failed_checks": failed_checks or [],
         "metrics": {
             "successful_searches": searches,
+            "search_rounds": search_rounds,
             "llm_calls": llm_calls,
             "duration_ms": duration_ms,
             "total_tokens": total_tokens,
+        },
+        "efficiency": {
+            "ok": efficiency_ok,
+            "violations": efficiency_violations or [],
+            "hit_step_limit": False,
         },
     }
 
@@ -169,7 +180,11 @@ def test_build_summary_aggregates_metrics_and_failures():
     assert summary["passed"] == 1
     assert summary["failed"] == 2
     assert summary["pass_rate"] == 0.3333
+    assert summary["efficiency"]["ok"] == 3
+    assert summary["efficiency"]["rate"] == 1.0
+    assert summary["efficiency"]["violations"] == []
     assert summary["avg_searches"] == 0.33
+    assert summary["avg_search_rounds"] == 0.33
     assert summary["avg_llm_calls"] == 1.33
     assert summary["avg_duration_ms"] == 2000
     assert summary["avg_total_tokens"] == 400
@@ -194,6 +209,60 @@ def test_build_summary_handles_empty_results():
     assert summary["avg_total_tokens"] == 0
     assert summary["failure_distribution"] == []
     assert summary["by_category"] == {}
+    assert summary["avg_search_rounds"] == 0.0
+    assert summary["efficiency"]["ok"] == 0
+    assert summary["efficiency"]["total"] == 0
+    assert summary["efficiency"]["rate"] == 0.0
+    assert summary["efficiency"]["violations"] == []
+
+
+def test_build_summary_reports_efficiency_rate_and_violations():
+    results = [
+        make_result("a", "标准推荐", True, searches=2, search_rounds=1, duration_ms=10000),
+        make_result(
+            "b", "标准推荐", True, searches=6, search_rounds=3, duration_ms=52000,
+            efficiency_ok=False,
+            efficiency_violations=[
+                {"name": "search_rounds", "detail": "搜索 3 轮，预算 2 轮"},
+                {"name": "searches", "detail": "成功搜索 6 次，预算 4 次"},
+                {"name": "duration", "detail": "耗时 52.0 秒，预算 45 秒"},
+            ],
+        ),
+        make_result(
+            "c", "多轮追问", False, failure_type="answer_contract", searches=0,
+            efficiency_ok=False,
+            efficiency_violations=[{"name": "duration", "detail": "耗时 46.0 秒，预算 45 秒"}],
+        ),
+    ]
+    summary = build_summary(results)
+
+    # 通过率只看“做对没”，b 虽然效率差但仍然算通过
+    assert summary["passed"] == 2
+    assert summary["pass_rate"] == 0.6667
+    assert summary["efficiency"]["ok"] == 1
+    assert summary["efficiency"]["rate"] == 0.3333
+    assert {item["name"]: item["count"] for item in summary["efficiency"]["violations"]} == {
+        "duration": 2,
+        "search_rounds": 1,
+        "searches": 1,
+    }
+    assert summary["avg_search_rounds"] == 1.33
+
+
+def test_format_efficiency_lists_over_budget_cases():
+    results = [
+        make_result("ok_case", "标准推荐", True, searches=1),
+        make_result(
+            "slow_case", "标准推荐", True, searches=5, efficiency_ok=False,
+            efficiency_violations=[{"name": "searches", "detail": "成功搜索 5 次，预算 4 次"}],
+        ),
+    ]
+
+    text = format_efficiency(results)
+    assert "效率未达标案例：" in text
+    assert "slow_case（标准推荐）：成功搜索 5 次，预算 4 次" in text
+    assert "ok_case" not in text
+    assert format_efficiency([results[0]]) == "效率未达标案例：无"
 
 
 def test_select_cases_supports_ids_limit_and_order():
@@ -243,7 +312,8 @@ def test_format_summary_and_failed_listing():
     summary_text = format_summary(summary)
     assert "通过 1 条" in summary_text
     assert "33.3%" in summary_text
-    assert "平均成功搜索：0.33 次/条" in summary_text
+    assert "效率达标：3 条，未达标 0 条，达标率 100.0%" in summary_text
+    assert "平均成功搜索：0.33 次/条 | 平均搜索轮次：0.33 轮/条" in summary_text
     assert "该搜没搜（missing_search）：1 条" in summary_text
     assert "标准推荐：1/2" in summary_text
 
@@ -269,15 +339,22 @@ def test_main_runs_offline_with_injected_runner(tmp_path, capsys):
     printed = capsys.readouterr().out
     assert "开始评测：共 1 条" in printed
     assert "[1/1] std_guomao_budget 通过" in printed
+    assert "搜索 1 次·1 轮" in printed
+    assert "效率达标" in printed
     assert "通过率 100.0%" in printed
+    assert "达标率 100.0%" in printed
+    assert "效率未达标案例：无" in printed
     assert "未通过案例：无" in printed
 
     report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["version"] == 2
+    assert report["cases_version"] == 2
     assert report["summary"]["total"] == 1
     assert report["summary"]["passed"] == 1
     assert report["selection"] == {"case": [], "limit": 1}
     assert report["results"][0]["id"] == "std_guomao_budget"
     assert report["results"][0]["passed"] is True
+    assert report["results"][0]["efficiency"]["ok"] is True
     assert report["results"][0]["trace"] == trace
 
 

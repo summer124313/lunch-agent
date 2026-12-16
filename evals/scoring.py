@@ -1,23 +1,36 @@
-"""评测规则：给单条评测结果打分。
+"""评测规则 v2：给单条评测结果打分。
 
-只做规则判定：行为指标来自 trace（有没有搜、搜了几次、有没有截断/异常），
+只做规则判定：行为指标来自 trace（有没有搜、搜了几轮/几次、有没有截断/异常），
 回答契约靠关键词组（是否给出首选结论、是否提缺点/价格等），不调用额外模型。
+
+v2 起把“做对没”和“快不快”分开：
+- passed 只看行为与回答契约，不因搜索次数/耗时判错；
+- 搜索轮次、成功搜索次数、耗时另按效率预算单独统计（efficiency），只告警、不混进通过率。
 """
 
 import json
 from pathlib import Path
 
 CASES_PATH = Path(__file__).with_name("cases.json")
-DEFAULT_MAX_SEARCHES = 3
 SEARCH_FAILURE_PREFIX = "搜索失败："
 SEARCH_MODES = ("required", "optional", "forbidden")
+DEFAULT_MAX_STEPS = 4  # 与 run_agent 默认的 max_steps 对应，用来判断是否用满轮次被迫收尾
+EFFICIENCY_BUDGET = {
+    "max_search_rounds": 2,
+    "max_searches": 4,
+    "max_duration_ms": 45000,
+}
+EFFICIENCY_LABELS = {
+    "search_rounds": "搜索轮次超预算",
+    "searches": "成功搜索次数超预算",
+    "duration": "耗时超预算",
+}
 
 FAILURE_LABELS = {
     "api_error": "接口/运行异常",
     "truncated": "回答被截断",
     "missing_search": "该搜没搜",
     "unexpected_search": "不该搜却搜了",
-    "too_many_searches": "搜索次数超限",
     "answer_contract": "回答缺必要内容",
     "forbidden_content": "出现禁止内容",
     "other": "其他失败",
@@ -71,6 +84,13 @@ def extract_metrics(trace: list[dict] | None) -> dict:
         for key in totals:
             totals[key] += _as_int(usage.get(key))
 
+    tool_steps = {
+        event.get("step")
+        for event in tool_events
+        if isinstance(event.get("step"), int) and not isinstance(event.get("step"), bool)
+    }
+    max_tool_step = max(tool_steps, default=0)
+
     return {
         "duration_ms": sum(_as_int(e.get("duration_ms")) for e in trace if isinstance(e, dict)),
         "llm_calls": len(llm_events),
@@ -80,9 +100,54 @@ def extract_metrics(trace: list[dict] | None) -> dict:
         "tool_errors": tool_errors,
         "llm_errors": sum(1 for e in llm_events if not e.get("ok")),
         "truncated": any(e.get("error") == "TruncatedResponse" for e in llm_events),
+        "search_rounds": len(tool_steps),
+        "hit_step_limit": max_tool_step >= DEFAULT_MAX_STEPS,
         "total_tokens": totals["total_tokens"],
         "prompt_tokens": totals["prompt_tokens"],
         "completion_tokens": totals["completion_tokens"],
+    }
+
+
+def evaluate_efficiency(metrics: dict, budget: dict | None = None) -> dict:
+    """按效率预算检查一条结果：只告警、不决定通过与否。"""
+    merged = {**EFFICIENCY_BUDGET, **(budget or {})}
+    violations: list[dict] = []
+
+    rounds = _as_int(metrics.get("search_rounds"))
+    if rounds > merged["max_search_rounds"]:
+        violations.append(
+            {
+                "name": "search_rounds",
+                "detail": f"搜索 {rounds} 轮，预算 {merged['max_search_rounds']} 轮",
+            }
+        )
+
+    searches = _as_int(metrics.get("successful_searches"))
+    if searches > merged["max_searches"]:
+        violations.append(
+            {
+                "name": "searches",
+                "detail": f"成功搜索 {searches} 次，预算 {merged['max_searches']} 次",
+            }
+        )
+
+    duration_ms = _as_int(metrics.get("duration_ms"))
+    if duration_ms > merged["max_duration_ms"]:
+        violations.append(
+            {
+                "name": "duration",
+                "detail": (
+                    f"耗时 {duration_ms / 1000:.1f} 秒，"
+                    f"预算 {merged['max_duration_ms'] / 1000:.0f} 秒"
+                ),
+            }
+        )
+
+    return {
+        "ok": not violations,
+        "budget": merged,
+        "violations": violations,
+        "hit_step_limit": bool(metrics.get("hit_step_limit")),
     }
 
 
@@ -97,8 +162,6 @@ def _classify_failure(checks: list[dict], metrics: dict, run_error: str) -> str:
         return "missing_search"
     if "search_forbidden" in failed_names:
         return "unexpected_search"
-    if "max_searches" in failed_names:
-        return "too_many_searches"
     if any(name.startswith("回答要求：") or name == "answer_non_empty" for name in failed_names):
         return "answer_contract"
     if any(name.startswith("禁止出现：") for name in failed_names):
@@ -136,9 +199,6 @@ def score_case(case: dict, answer: str, trace: list[dict] | None, error: str | N
     else:
         check("search_optional", True, f"成功搜索 {searches} 次")
 
-    max_searches = expect.get("max_searches", DEFAULT_MAX_SEARCHES)
-    check("max_searches", searches <= max_searches, f"成功搜索 {searches} 次，上限 {max_searches}")
-
     text = (answer or "").strip()
     check("answer_non_empty", bool(text), "" if text else "回答为空")
 
@@ -160,6 +220,7 @@ def score_case(case: dict, answer: str, trace: list[dict] | None, error: str | N
 
     failed = [c for c in checks if not c["passed"]]
     failure_type = None if not failed else _classify_failure(failed, metrics, run_error)
+    efficiency = evaluate_efficiency(metrics, case.get("budget"))
 
     return {
         "id": case.get("id", "unknown"),
@@ -170,6 +231,7 @@ def score_case(case: dict, answer: str, trace: list[dict] | None, error: str | N
         "failed_checks": [{"name": c["name"], "detail": c["detail"]} for c in failed],
         "checks": checks,
         "metrics": metrics,
+        "efficiency": efficiency,
     }
 
 
@@ -231,9 +293,27 @@ def validate_cases(cases) -> list[str]:
 
         if expect.get("search", "optional") not in SEARCH_MODES:
             problems.append(f"{where} 的 expect.search 只能是 required/optional/forbidden")
-        max_searches = expect.get("max_searches", DEFAULT_MAX_SEARCHES)
-        if not isinstance(max_searches, int) or isinstance(max_searches, bool) or max_searches < 0:
-            problems.append(f"{where} 的 expect.max_searches 必须是非负整数")
+        if "max_searches" in expect:
+            # v1 考卷的遗留字段：允许加载但不再参与及格判定
+            max_searches = expect["max_searches"]
+            if not isinstance(max_searches, int) or isinstance(max_searches, bool) or max_searches < 0:
+                problems.append(f"{where} 的 expect.max_searches 必须是非负整数")
+
+        budget = case.get("budget")
+        if budget is not None:
+            if not isinstance(budget, dict):
+                problems.append(f"{where} 的 budget 必须是对象")
+            else:
+                for key in ("max_search_rounds", "max_searches", "max_duration_ms"):
+                    if key not in budget:
+                        continue
+                    value = budget[key]
+                    if (
+                        not isinstance(value, int)
+                        or isinstance(value, bool)
+                        or value <= 0
+                    ):
+                        problems.append(f"{where} 的 budget.{key} 必须是正整数")
 
         groups = expect.get("answer_groups", [])
         if not isinstance(groups, list):
@@ -261,12 +341,18 @@ def validate_cases(cases) -> list[str]:
     return problems
 
 
-def load_cases(path=None) -> list[dict]:
-    """读取评测集；结构有问题就直接报错，避免带着坏考卷开跑。"""
+def load_eval_set(path=None) -> tuple[int, list[dict]]:
+    """读取评测集文件，返回（version, cases）；结构有问题就直接报错。"""
     path = Path(path) if path else CASES_PATH
     data = json.loads(path.read_text(encoding="utf-8"))
     cases = data.get("cases") if isinstance(data, dict) else data
+    version = data.get("version", 1) if isinstance(data, dict) else 1
     problems = validate_cases(cases)
     if problems:
         raise ValueError("评测集格式有问题：\n" + "\n".join(problems))
-    return cases
+    return version, cases
+
+
+def load_cases(path=None) -> list[dict]:
+    """读取评测集；结构有问题就直接报错，避免带着坏考卷开跑。"""
+    return load_eval_set(path)[1]

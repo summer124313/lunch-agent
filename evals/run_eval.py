@@ -18,7 +18,13 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from agent import AgentError, run_agent  # noqa: E402
-from evals.scoring import FAILURE_LABELS, load_cases, score_case  # noqa: E402
+from evals.scoring import (  # noqa: E402
+    EFFICIENCY_BUDGET,
+    EFFICIENCY_LABELS,
+    FAILURE_LABELS,
+    load_eval_set,
+    score_case,
+)
 
 REPORTS_DIR = Path(__file__).with_name("reports")
 
@@ -62,15 +68,34 @@ def run_all(cases: list[dict], runner=None, on_result=None) -> list[dict]:
 
 
 def build_summary(results: list[dict]) -> dict:
-    """把逐条结果汇总成成绩单：通过率、平均搜索/调用/耗时/tokens、失败分布、分场景通过。"""
+    """把逐条结果汇总成成绩单：通过率、效率达标率、平均指标、失败分布、分场景通过。
+
+    通过率只反映“做对没”；效率达标率单独按预算统计（搜索轮次/成功搜索次数/耗时），
+    两者互不混算。
+    """
     total = len(results)
     passed = sum(1 for result in results if result.get("passed"))
     metrics = [result.get("metrics") or {} for result in results]
 
     total_searches = sum(int(item.get("successful_searches") or 0) for item in metrics)
+    total_rounds = sum(int(item.get("search_rounds") or 0) for item in metrics)
     total_llm_calls = sum(int(item.get("llm_calls") or 0) for item in metrics)
     total_duration_ms = sum(int(item.get("duration_ms") or 0) for item in metrics)
     total_tokens = sum(int(item.get("total_tokens") or 0) for item in metrics)
+
+    efficient = sum(1 for result in results if (result.get("efficiency") or {}).get("ok"))
+    violation_counts: Counter = Counter()
+    for result in results:
+        for violation in (result.get("efficiency") or {}).get("violations") or []:
+            violation_counts[violation.get("name") or "unknown"] += 1
+    efficiency_violations = [
+        {
+            "name": name,
+            "label": EFFICIENCY_LABELS.get(name, "其他超预算"),
+            "count": count,
+        }
+        for name, count in violation_counts.most_common()
+    ]
 
     failure_counts = Counter(
         result.get("failure_type") or "unknown"
@@ -106,7 +131,15 @@ def build_summary(results: list[dict]) -> dict:
         "passed": passed,
         "failed": total - passed,
         "pass_rate": round(passed / total, 4) if total else 0.0,
+        "efficiency": {
+            "budget": dict(EFFICIENCY_BUDGET),
+            "ok": efficient,
+            "total": total,
+            "rate": round(efficient / total, 4) if total else 0.0,
+            "violations": efficiency_violations,
+        },
         "avg_searches": round(total_searches / total, 2) if total else 0.0,
+        "avg_search_rounds": round(total_rounds / total, 2) if total else 0.0,
         "avg_llm_calls": round(total_llm_calls / total, 2) if total else 0.0,
         "avg_duration_ms": int(round(total_duration_ms / total)) if total else 0,
         "total_duration_ms": total_duration_ms,
@@ -146,21 +179,39 @@ def format_result_line(index: int, total: int, result: dict) -> str:
         label = result.get("failure_label") or result.get("failure_type") or "未通过"
         reasons = "、".join(check["name"] for check in result.get("failed_checks") or [])
         status = f"未通过（{label}：{reasons}）" if reasons else f"未通过（{label}）"
+    efficiency = result.get("efficiency") or {}
+    efficiency_text = "效率达标" if efficiency.get("ok") else "效率超预算"
     return (
         f"[{index}/{total}] {result.get('id', '?')} {status} | "
-        f"搜索 {metrics.get('successful_searches', 0)} 次 | "
+        f"搜索 {metrics.get('successful_searches', 0)} 次·{metrics.get('search_rounds', 0)} 轮 | "
         f"模型 {metrics.get('llm_calls', 0)} 次 | "
-        f"{metrics.get('duration_ms', 0)} ms"
+        f"{metrics.get('duration_ms', 0)} ms | {efficiency_text}"
     )
 
 
 def format_summary(summary: dict) -> str:
+    efficiency = summary.get("efficiency") or {}
+    budget = efficiency.get("budget") or EFFICIENCY_BUDGET
     lines = [
         f"评测完成：{summary['total']} 条，通过 {summary['passed']} 条，失败 {summary['failed']} 条，"
         f"通过率 {summary['pass_rate'] * 100:.1f}%",
-        f"平均成功搜索：{summary['avg_searches']:.2f} 次/条 | 平均模型调用：{summary['avg_llm_calls']:.2f} 次/条",
+        f"效率达标：{efficiency.get('ok', 0)} 条，未达标 {summary['total'] - efficiency.get('ok', 0)} 条，"
+        f"达标率 {efficiency.get('rate', 0.0) * 100:.1f}%"
+        f"（预算：≤{budget['max_search_rounds']} 轮搜索、"
+        f"≤{budget['max_searches']} 次成功搜索、"
+        f"≤{budget['max_duration_ms'] / 1000:.0f} 秒）",
+        f"平均成功搜索：{summary['avg_searches']:.2f} 次/条 | "
+        f"平均搜索轮次：{summary['avg_search_rounds']:.2f} 轮/条 | "
+        f"平均模型调用：{summary['avg_llm_calls']:.2f} 次/条",
         f"平均耗时：{summary['avg_duration_ms'] / 1000:.2f} 秒/条 | 平均 tokens：{summary['avg_total_tokens']}",
     ]
+    violations = efficiency.get("violations") or []
+    if violations:
+        lines.append("效率超预算分布：")
+        for item in violations:
+            lines.append(f"  - {item['label']}（{item['name']}）：{item['count']} 条")
+    else:
+        lines.append("效率超预算分布：无")
     if summary["failure_distribution"]:
         lines.append("失败分布：")
         for item in summary["failure_distribution"]:
@@ -186,6 +237,23 @@ def format_failed(results: list[dict]) -> str:
         )
         suffix = f"：{reasons}" if reasons else ""
         lines.append(f"  - {result.get('id', '?')}（{result.get('category', '')}）{label}{suffix}")
+    return "\n".join(lines)
+
+
+def format_efficiency(results: list[dict]) -> str:
+    """列出效率超预算的案例，方便看清慢在哪。"""
+    over = [result for result in results if not (result.get("efficiency") or {}).get("ok")]
+    if not over:
+        return "效率未达标案例：无"
+    lines = ["效率未达标案例："]
+    for result in over:
+        efficiency = result.get("efficiency") or {}
+        reasons = "；".join(
+            violation.get("detail") or violation.get("name") or ""
+            for violation in efficiency.get("violations") or []
+        )
+        suffix = f"：{reasons}" if reasons else ""
+        lines.append(f"  - {result.get('id', '?')}（{result.get('category', '')}）{suffix}")
     return "\n".join(lines)
 
 
@@ -221,7 +289,7 @@ def _now_iso() -> str:
 def main(argv=None, runner=None) -> int:
     args = parse_args(argv)
     try:
-        all_cases = load_cases()
+        cases_version, all_cases = load_eval_set()
         selected = select_cases(all_cases, ids=args.case, limit=args.limit)
     except ValueError as exc:
         print(f"错误：{exc}")
@@ -237,7 +305,8 @@ def main(argv=None, runner=None) -> int:
     finished_at = _now_iso()
     summary = build_summary(results)
     report = {
-        "version": 1,
+        "version": 2,
+        "cases_version": cases_version,
         "started_at": started_at,
         "finished_at": finished_at,
         "selection": {"case": args.case, "limit": args.limit},
@@ -248,6 +317,7 @@ def main(argv=None, runner=None) -> int:
 
     print()
     print(format_summary(summary))
+    print(format_efficiency(results))
     print(format_failed(results))
     print(f"报告已保存：{saved_path}")
     return 0
