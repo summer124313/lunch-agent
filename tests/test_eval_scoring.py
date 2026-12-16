@@ -188,6 +188,17 @@ def test_agent_error_is_api_error():
     assert "run_ok" in failed_names(result)
 
 
+def test_content_filter_has_its_own_failure_type():
+    trace = [llm_event(ok=False, error="ResponseBlocked")]
+    result = score_case(make_case(FULL_EXPECT), "抱歉，模型服务这次把请求拦截了。", trace)
+
+    assert result["passed"] is False
+    assert result["metrics"]["filtered"] is True
+    assert result["failure_type"] == "content_filter"
+    assert result["failure_label"] == FAILURE_LABELS["content_filter"]
+    assert "run_ok" in failed_names(result)
+
+
 def test_missing_answer_group_fails_with_its_name():
     answer = "1. A 店，人均 45 元。\n今天最推荐 A 店。"
     result = score_case(make_case(FULL_EXPECT), answer, [llm_event(), tool_event()])

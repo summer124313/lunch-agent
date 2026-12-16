@@ -18,7 +18,7 @@
 
 **记住：模型只负责“说”要调用工具，真正执行的是 `agent.py` 里的 Python 代码。**
 
-当前版本是 v2：有 66 条离线测试兜底（见“测试与验收”），改完代码先跑测试。
+当前版本是 v2：有 71 条离线测试兜底（见“测试与验收”），改完代码先跑测试。
 
 ## 文件说明
 
@@ -28,7 +28,7 @@
 | `agent.py` | Agent 循环：调 MiMo、执行工具 |
 | `tools.py` | `web_search()` + 工具说明书 |
 | `test_apis.py` | 单独测试两个 API |
-| `tests/` | 离线测试（66 条，不联网、不花钱） |
+| `tests/` | 离线测试（71 条，不联网、不花钱） |
 | `evals/cases.json` | 冻结评测集 v2：19 条“考卷”（输入 + 判分规则） |
 | `evals/cases_v1.json` | v1 考卷归档（对照用，程序不读取） |
 | `evals/scoring.py` | 规则打分器 v2：判定通过情况、失败类型、硬指标与效率预算 |
@@ -48,7 +48,7 @@
 & "C:\Users\Tdsheep\anaconda3\python.exe" -m pytest -q
 ```
 
-预期 `66 passed`。测试用假函数替换了 `agent.call_mimo` 和 `agent.web_search`，不会发真实请求、不消耗额度，覆盖主链路和各类兜底分支、提示词行为规则，以及评测集格式、打分规则、批量评测器和报告重放。**每次改完代码先跑它。**
+预期 `71 passed`。测试用假函数替换了 `agent.call_mimo` 和 `agent.web_search`，不会发真实请求、不消耗额度，覆盖主链路和各类兜底分支（含截断、content_filter 安全过滤）、提示词行为规则，以及评测集格式、打分规则、批量评测器和报告重放。**每次改完代码先跑它。**
 
 ### 2. 真实冒烟（消耗少量额度，需要 `.env`）
 
@@ -151,6 +151,9 @@ DEEPSEEK_API_KEY=你的 DeepSeek key
 
 **MiMo 返回 401**
 key 不对，或者 key 和接口地址不匹配。先用你之前能跑通的 curl 对照一下。
+
+**页面提示“模型服务这次把请求拦截了”**
+上游返回了 `finish_reason=content_filter`（通常是安全策略误判）。Agent 不会再展示上游英文原文，换个说法或稍后再试；评测里记为“回答被安全过滤（content_filter）”。
 
 **搜索返回 401/403**
 DeepSeek key 不对，或者没有搜索权限。

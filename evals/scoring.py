@@ -29,6 +29,7 @@ EFFICIENCY_LABELS = {
 FAILURE_LABELS = {
     "api_error": "接口/运行异常",
     "truncated": "回答被截断",
+    "content_filter": "回答被安全过滤",
     "missing_search": "该搜没搜",
     "unexpected_search": "不该搜却搜了",
     "answer_contract": "回答缺必要内容",
@@ -100,6 +101,7 @@ def extract_metrics(trace: list[dict] | None) -> dict:
         "tool_errors": tool_errors,
         "llm_errors": sum(1 for e in llm_events if not e.get("ok")),
         "truncated": any(e.get("error") == "TruncatedResponse" for e in llm_events),
+        "filtered": any(e.get("error") == "ResponseBlocked" for e in llm_events),
         "search_rounds": len(tool_steps),
         "hit_step_limit": max_tool_step >= DEFAULT_MAX_STEPS,
         "total_tokens": totals["total_tokens"],
@@ -156,6 +158,8 @@ def _classify_failure(checks: list[dict], metrics: dict, run_error: str) -> str:
     failed_names = [c["name"] for c in checks if not c["passed"]]
     if metrics.get("truncated") or run_error == "TruncatedResponse":
         return "truncated"
+    if metrics.get("filtered") or run_error == "ResponseBlocked":
+        return "content_filter"
     if "run_ok" in failed_names:
         return "api_error"
     if "search_required" in failed_names:
