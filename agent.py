@@ -134,6 +134,55 @@ def call_mimo(messages: list[dict], tools: list[dict] | None = None) -> tuple[di
     return message, meta
 
 
+_clock = time.perf_counter  # 单独起个名字，测试里可以换成假时钟
+
+
+def _elapsed_ms(started: float) -> int:
+    return int((_clock() - started) * 1000)
+
+
+def _llm_event(step: int, started: float, meta: dict | None = None, error: str = "") -> dict:
+    """一条“调模型”的轨迹：耗时、是否成功、finish_reason、token 用量。"""
+    event = {
+        "type": "llm",
+        "step": step,
+        "duration_ms": _elapsed_ms(started),
+        "ok": not error,
+    }
+    if error:
+        event["error"] = error  # 只记错误类型名，不记上游原始响应
+    else:
+        meta = meta or {}
+        event["finish_reason"] = meta.get("finish_reason")
+        event["usage"] = meta.get("usage") or {}
+    return event
+
+
+def _tool_event(
+    step: int,
+    name: str,
+    started: float,
+    *,
+    query: str = "",
+    result: str = "",
+    error: str = "",
+) -> dict:
+    """一条“调工具”的轨迹：工具名、搜索词、耗时、回填给模型的内容、错误码。"""
+    event = {
+        "type": "tool",
+        "step": step,
+        "name": name,
+        "duration_ms": _elapsed_ms(started),
+        "ok": not error,
+    }
+    if query:
+        event["query"] = query
+    if result:
+        event["result"] = result
+    if error:
+        event["error"] = error
+    return event
+
 
 def run_agent(
     user_messages: list[dict],
@@ -141,7 +190,11 @@ def run_agent(
     area: str,
     max_steps: int = 4,
 ) -> tuple[str, list[dict]]:
-    """跑完整个 Agent 循环，返回（最终回答, 搜索轨迹）。"""
+    """跑完整个 Agent 循环，返回（最终回答, trace）。
+
+    trace 是结构化事件列表：每调一次模型记一条 type="llm"，每处理一次工具调用记一条
+    type="tool"；每条都带 step、duration_ms、ok，失败时带 error（错误类型/错误码）。
+    """
     messages = [
         {"role": "system", "content": build_system_prompt(city, area)},
         *user_messages,
@@ -152,11 +205,15 @@ def run_agent(
     city_text = _clean(city)
     area_text = _clean(area)
 
-    for _ in range(max_steps):
+    for step in range(1, max_steps + 1):
+        started = _clock()
         try:
-            message, _meta = call_mimo(messages, tools=[SEARCH_TOOL])
+            message, meta = call_mimo(messages, tools=[SEARCH_TOOL])
         except TruncatedResponse:
+            trace.append(_llm_event(step, started, error="TruncatedResponse"))
             return TRUNCATED_HINT, trace
+        trace.append(_llm_event(step, started, meta=meta))
+
         tool_calls = message.get("tool_calls") or []
         if not isinstance(tool_calls, list):
             tool_calls = []
@@ -179,6 +236,7 @@ def run_agent(
             function = call.get("function") or {}
             name = function.get("name", "")
             raw_args = function.get("arguments") or "{}"
+            started = _clock()
 
             if isinstance(raw_args, str):
                 try:
@@ -190,14 +248,21 @@ def run_agent(
 
             if not isinstance(args, dict):
                 result = "工具参数不是合法 JSON，请重新调用并传入 query。"
-                query = ""
+                trace.append(
+                    _tool_event(step, name, started, result=result, error="invalid_arguments")
+                )
             elif name != "web_search":
                 result = f"未知工具：{name}。你只能使用 web_search。"
-                query = ""
+                trace.append(
+                    _tool_event(step, name, started, result=result, error="unknown_tool")
+                )
             else:
                 query = " ".join(str(args.get("query", "")).split())[:128]
                 if not query:
                     result = "搜索词为空，请传入一个包含城市或商圈的 query。"
+                    trace.append(
+                        _tool_event(step, name, started, result=result, error="empty_query")
+                    )
                 else:
                     # 模型偶尔会忘记带城市/商圈，这里帮它补上
                     missing = [
@@ -210,10 +275,18 @@ def run_agent(
 
                     if query in seen_queries:
                         result = "这个搜索词刚刚已经搜过，请直接使用已有结果，不要重复搜索。"
+                        trace.append(
+                            _tool_event(
+                                step, name, started,
+                                query=query, result=result, error="duplicate_query",
+                            )
+                        )
                     else:
                         seen_queries.add(query)
                         result = web_search(query)
-                        trace.append({"query": query, "result": result})
+                        trace.append(
+                            _tool_event(step, name, started, query=query, result=result)
+                        )
 
             messages.append(
                 {
@@ -230,13 +303,39 @@ def run_agent(
             "content": "请基于目前已经查到的信息，直接给出最终建议；如果信息不足，请如实说明。",
         }
     )
+    final_step = max_steps + 1
+    started = _clock()
     try:
-        final_message, _meta = call_mimo(messages, tools=None)
-        answer = (final_message.get("content") or "").strip()
+        final_message, meta = call_mimo(messages, tools=None)
     except TruncatedResponse:
+        trace.append(_llm_event(final_step, started, error="TruncatedResponse"))
         answer = TRUNCATED_HINT
-    except RuntimeError:
+    except RuntimeError as exc:
+        trace.append(_llm_event(final_step, started, error=exc.__class__.__name__))
         answer = ""
+    else:
+        trace.append(_llm_event(final_step, started, meta=meta))
+        answer = (final_message.get("content") or "").strip()
     if not answer:
         answer = "我查了几次，信息还是不够。建议你先按预算和口味选一个品类，我再帮你缩小范围。"
     return answer, trace
+
+
+def summarize_trace(trace: list[dict]) -> dict:
+    """把 trace 汇总成一行指标：总耗时、模型/搜索次数、失败次数、token 合计。"""
+    llm_events = [event for event in trace if event.get("type") == "llm"]
+    totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    for event in llm_events:
+        usage = event.get("usage") or {}
+        for key in totals:
+            totals[key] += int(usage.get(key) or 0)
+    return {
+        "duration_ms": sum(int(event.get("duration_ms") or 0) for event in trace),
+        "llm_calls": len(llm_events),
+        "searches": sum(
+            1 for event in trace if event.get("type") == "tool" and event.get("ok")
+        ),
+        "errors": sum(1 for event in trace if not event.get("ok")),
+        **totals,
+    }
+

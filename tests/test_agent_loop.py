@@ -32,7 +32,12 @@ def test_search_then_answer(monkeypatch):
 
     assert answer == "推荐 A 店，人均 45 元。"
     assert searched == ["北京 国贸 不辣 午饭"]                # 自动补了城市，只搜一次
-    assert trace == [{"query": "北京 国贸 不辣 午饭", "result": "模拟搜索结果：A 店，人均 45 元"}]
+    assert [event["type"] for event in trace] == ["llm", "tool", "llm"]
+    search_event = trace[1]
+    assert search_event["query"] == "北京 国贸 不辣 午饭"
+    assert search_event["result"] == "模拟搜索结果：A 店，人均 45 元"
+    assert search_event["ok"] is True
+
 
     # 模型调用两次，都带工具；第二次的末尾是 id 对得上的 tool 消息
     assert len(calls) == 2
@@ -82,7 +87,8 @@ def test_bad_tool_calls_are_fed_back(monkeypatch, name, arguments, expected):
 
     assert answer == "查不到就直说。"
     assert searched == []          # 坏调用不能真的去搜索
-    assert trace == []
+    assert [e for e in trace if e["type"] == "tool" and e["ok"]] == []
+    assert trace[1]["ok"] is False  # 坏调用本身记在 trace 里，方便复盘
     tool_msg = calls[1][-1]        # 模型第二次被调用时，最后一条是回填的 tool 消息
     assert tool_msg["role"] == "tool"
     assert tool_msg["tool_call_id"] == "call_1"
@@ -118,7 +124,8 @@ def test_duplicate_query_is_not_searched_twice(monkeypatch):
 
     assert answer == "就这些。"
     assert searched == ["北京 国贸 午饭"]     # 只真正搜了一次
-    assert len(trace) == 1
+    assert len([e for e in trace if e["type"] == "tool" and e["ok"]]) == 1
+    assert any(e.get("error") == "duplicate_query" for e in trace)
     repeat_msg = calls[2][-1]                  # 第三次调模型前，最后一条是第二次的 tool 结果
     assert repeat_msg["role"] == "tool"
     assert repeat_msg["tool_call_id"] == "call_2"
@@ -149,7 +156,8 @@ def test_max_steps_forces_final_answer_without_tools(monkeypatch):
 
     assert answer == "基于已有信息，推荐 A 店。"
     assert len(calls) == 3                  # 2 轮搜索 + 1 次强制收尾
-    assert len(trace) == 2
+    assert [e["type"] for e in trace] == ["llm", "tool", "llm", "tool", "llm"]
+    assert len([e for e in trace if e["type"] == "tool" and e["ok"]]) == 2
     assert calls[2]["tools"] is None        # 收尾那次不给工具
     assert calls[2]["messages"][-1]["role"] == "user"
     assert "已经查到的信息" in calls[2]["messages"][-1]["content"]
@@ -171,7 +179,9 @@ def test_wrapup_failure_returns_fallback_but_keeps_trace(monkeypatch):
         [{"role": "user", "content": "午饭"}], city="北京", area="国贸", max_steps=1
     )
 
-    assert "信息还是不够" in answer   # v1 的“吞错”行为，阶段二会改成明确报错
-    assert len(trace) == 1
+    assert "信息还是不够" in answer   # v1 的“吞错”行为，2.4 会改成明确报错
+    assert len([e for e in trace if e["type"] == "tool" and e["ok"]]) == 1
+    assert trace[-1]["type"] == "llm" and trace[-1]["ok"] is False
+    assert trace[-1]["error"] == "RuntimeError"
 
 

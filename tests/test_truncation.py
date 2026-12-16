@@ -61,7 +61,9 @@ def test_run_agent_does_not_return_truncated_answer_as_final(monkeypatch):
     )
 
     assert "截断" in answer
-    assert trace == []
+    assert [e for e in trace if e["type"] == "tool"] == []
+    assert trace[-1]["type"] == "llm" and trace[-1]["ok"] is False
+    assert trace[-1]["error"] == "TruncatedResponse"
 
 
 def test_wrapup_truncation_is_not_disguised_as_missing_info(monkeypatch):
@@ -82,4 +84,6 @@ def test_wrapup_truncation_is_not_disguised_as_missing_info(monkeypatch):
 
     assert "截断" in answer
     assert "信息还是不够" not in answer
-    assert len(trace) == 1
+    assert len([e for e in trace if e["type"] == "tool" and e["ok"]]) == 1
+    assert trace[-1]["type"] == "llm" and trace[-1]["ok"] is False
+    assert trace[-1]["error"] == "TruncatedResponse"

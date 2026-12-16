@@ -1,8 +1,11 @@
 """Streamlit 界面：午餐推荐助手。"""
 
+import json
+
 import streamlit as st
 
-from agent import call_mimo, run_agent
+from agent import call_mimo, run_agent, summarize_trace
+
 
 st.set_page_config(
     page_title="午餐推荐助手",
@@ -89,10 +92,34 @@ if prompt:
             st.markdown(answer)
 
             if trace:
-                with st.expander(f"查看搜索过程（{len(trace)} 次）"):
+                summary = summarize_trace(trace)
+                with st.expander(
+                    f"查看运行轨迹（{summary['llm_calls']} 次模型 · "
+                    f"{summary['searches']} 次搜索 · {summary['duration_ms']} ms）"
+                ):
                     for index, item in enumerate(trace, start=1):
-                        st.markdown(f"**{index}. 搜索词：** `{item['query']}`")
-                        st.text(item["result"][:800])
+                        if item["type"] == "llm":
+                            reason = item.get("finish_reason") or "-"
+                            tokens = (item.get("usage") or {}).get("total_tokens", 0)
+                            status = "成功" if item["ok"] else f"失败（{item['error']}）"
+                            st.markdown(
+                                f"**{index}. 调模型** · {item['duration_ms']} ms · "
+                                f"finish_reason=`{reason}` · tokens={tokens} · {status}"
+                            )
+                        else:
+                            title = f"**{index}. 工具 `{item['name']}`** · {item['duration_ms']} ms"
+                            if item["ok"]:
+                                st.markdown(f"{title} · 搜索词：`{item.get('query', '')}`")
+                                st.text(item["result"][:800])
+                            else:
+                                st.markdown(f"{title} · 未执行（`{item['error']}`）")
+                    st.download_button(
+                        "导出轨迹 JSON",
+                        data=json.dumps(trace, ensure_ascii=False, indent=2),
+                        file_name="trace.json",
+                        mime="application/json",
+                    )
+
         except Exception as exc:
             st.error(f"调用失败：{exc}")
 
