@@ -66,7 +66,7 @@ SYSTEM_PROMPT = """你是一个午餐推荐助手，任务是帮用户快速决�
 3. 推荐具体店铺前，必须先调用 web_search 查真实信息：即使没有填写商圈/地标，也要按城市加预算、口味去搜；没有成功搜索之前，不准写出具体店名、距离、营业时间等细节。搜不到就如实说明，不要编造店名。
 4. 搜索要节制，但节制不等于不搜：每次推荐至少搜 1 轮，通常 1–2 轮、总共成功搜索不超过 4 次就够；每轮最多同时搜 2 个不同关键词，信息够用就停止搜索直接回答，不要重复搜同一个词。
 5. 搜索结果要对得上用户说的位置：如果搜不到用户指定的商圈/地标，或搜到的结果明显是别的地方，必须如实说明“没搜到/无法确认该地点”，请用户确认位置，不要自行替换成别的商圈或直接推荐；如果改为推荐附近的近似地点，要明确说明这不是用户指定的位置。用户没有填写商圈/地标时，按城市正常搜索推荐即可，不要因此拒答或反问位置。
-6. 最终给 3 个候选（不够就如实说明），每个写：店名/主打菜、人均、推荐理由、可能的缺点（距离、排队）。
+6. 最终给 3 个候选（不够就如实说明），每个写：店名/主打菜、人均、推荐理由、可能的缺点（距离、排队）。如果用户要求超过 3 家、每家写很长或要完整菜单/精确路线，不要停下来反问，仍先按本规则给出 3 个候选和一句最推荐，并说明其余信息可以再追问补充。
 7. 最后用一句话给出“今天最推荐哪一个”。
 8. 遇到多轮追问（例如某一家店营业到几点）：只回答当前问题，不要重复整份推荐；历史消息或搜索结果里没有的信息不要编造，可以先用 web_search 查证，仍查不到就如实说明不确定，并建议电话确认。
 9. 用中文回答，简洁一点，不要说废话。
@@ -242,6 +242,21 @@ def _clean_assistant_message(message: dict) -> dict:
         cleaned["tool_calls"] = tool_calls
     return cleaned
 
+
+def _looks_like_tool_call_text(text: str) -> bool:
+    """模型在没有工具可用时，偶尔会把工具调用“写成普通文本”（如 <tool_call>...）。
+
+    这种内容不是给用户看的回答，要当成空回答处理，换友好兜底。
+    """
+    return "<tool_call>" in text or "</tool_call>" in text or "<function=" in text
+
+
+WRAPUP_PROMPT = (
+    "请基于目前已经查到的信息，用中文直接给出最终建议，不要再调用搜索工具；"
+    "如果信息不足，请如实说明。"
+)
+
+
 def run_agent(
     user_messages: list[dict],
     city: str,
@@ -256,7 +271,8 @@ def run_agent(
     type="tool"；每条都带 step、duration_ms、ok，失败时带 error（错误类型/错误码）。
 
     搜索有代码层硬预算：每一轮最多真正执行 max_searches_per_step 个搜索，
-    整次对话最多执行 max_searches 次成功搜索；预算用完后不再把搜索工具交给模型。
+    整次对话最多执行 max_searches 次成功搜索；预算用完后不再让模型继续搜，
+    而是走“强制收尾”：明确要求它基于已有信息直接给出最终建议。
     “搜索失败：...”不算成功搜索，不占预算。
     """
     messages = [
@@ -266,11 +282,13 @@ def run_agent(
     trace: list[dict] = []
     seen_queries: set[str] = set()
     searches_done = 0
+    steps_used = 0
 
     city_text = _clean(city)
     area_text = _clean(area)
 
     for step in range(1, max_steps + 1):
+        steps_used = step
         started = _clock()
         tools = [SEARCH_TOOL] if searches_done < max_searches else None
         try:
@@ -292,7 +310,7 @@ def run_agent(
 
         if not tool_calls:
             answer = (message.get("content") or "").strip()
-            if not answer:
+            if not answer or _looks_like_tool_call_text(answer):
                 answer = "我暂时没想到合适的建议，你可以补充一下预算或口味吗？"
             return answer, trace
 
@@ -394,14 +412,13 @@ def run_agent(
                 }
             )
 
-    # 超过最大轮数，强制收尾，避免无限搜索
-    messages.append(
-        {
-            "role": "user",
-            "content": "请基于目前已经查到的信息，直接给出最终建议；如果信息不足，请如实说明。",
-        }
-    )
-    final_step = max_steps + 1
+        # 成功搜索预算用尽：本轮 tool 消息都回填完后，直接进入强制收尾
+        if searches_done >= max_searches:
+            break
+
+    # 超过最大轮数或搜索预算用尽，强制收尾，避免无限搜索
+    messages.append({"role": "user", "content": WRAPUP_PROMPT})
+    final_step = steps_used + 1
     started = _clock()
     try:
         final_message, meta = call_mimo(messages, tools=None)
@@ -417,7 +434,7 @@ def run_agent(
     else:
         trace.append(_llm_event(final_step, started, meta=meta))
         answer = (final_message.get("content") or "").strip()
-    if not answer:
+    if not answer or _looks_like_tool_call_text(answer):
         answer = "我查了几次，信息还是不够。建议你先按预算和口味选一个品类，我再帮你缩小范围。"
     return answer, trace
 
