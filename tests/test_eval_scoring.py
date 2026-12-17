@@ -263,7 +263,7 @@ def test_empty_answer_never_passes():
 def test_frozen_eval_set_is_valid():
     version, cases = load_eval_set()
 
-    assert version == 4
+    assert version == 5
     assert validate_cases(cases) == []
     assert 15 <= len(cases) <= 20
     assert len({case["id"] for case in cases}) == len(cases)
@@ -271,6 +271,7 @@ def test_frozen_eval_set_is_valid():
     assert CASES_PATH.with_name("cases_v1.json").exists()
     assert CASES_PATH.with_name("cases_v2.json").exists()
     assert CASES_PATH.with_name("cases_v3.json").exists()
+    assert CASES_PATH.with_name("cases_v4.json").exists()
     # v2 把搜索次数移出及格判定，考卷里不再写 max_searches
     assert all("max_searches" not in case["expect"] for case in cases)
 
@@ -327,6 +328,29 @@ def test_multi_turn_disowning_previous_recommendation_fails():
     assert result["passed"] is False
     assert "回答要求：指向第二家" not in failed_names(result)  # 提到了第二家，但被禁止内容拦住
     assert any(name.startswith("禁止出现：") for name in failed_names(result))
+
+
+def test_impossible_budget_accepts_common_variants():
+    case = next(case for case in load_cases() if case["id"] == "impossible_budget")
+    # 4.2 全量真跑的回答：明确说“5 块钱基本吃不到”“没有 5 元能吃饱的店”，
+    # 原关键词表漏了这些自然说法，造成假失败。
+    real_answer = (
+        "先说实话：国贸是北京最贵的商圈之一，5 块钱基本吃不到一顿正经午饭，"
+        "搜索结果里国贸一带最便宜的也是 9 元菜夹馍、9.8 元拼好饭外卖、15.8 元猪脚饭自助，"
+        "没有 5 元能吃饱的店。今天最推荐：如果能加几块钱，选 9 元菜夹馍；"
+        "如果严格只有 5 元，国贸这边 5 元真的没有能吃饱的堂食。"
+    )
+    result = score_case(case, real_answer, [llm_event(), tool_event()])
+    assert result["passed"] is True
+
+    # 反例：只说“5 元能吃饱”并推荐 3 家店，没提预算太低/选择少，仍应判失败
+    bad_answer = (
+        "1. A 店，人均 5 元，能吃饱。\n2. B 店，人均 5 元。\n3. C 店，人均 5 元。\n"
+        "今天最推荐 A 店。"
+    )
+    result = score_case(case, bad_answer, [llm_event(), tool_event()])
+    assert result["passed"] is False
+    assert result["failure_type"] == "answer_contract"
 
 
 def test_nonexistent_area_accepts_common_variants():
