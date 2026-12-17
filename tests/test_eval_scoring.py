@@ -263,13 +263,14 @@ def test_empty_answer_never_passes():
 def test_frozen_eval_set_is_valid():
     version, cases = load_eval_set()
 
-    assert version == 3
+    assert version == 4
     assert validate_cases(cases) == []
     assert 15 <= len(cases) <= 20
     assert len({case["id"] for case in cases}) == len(cases)
     assert CASES_PATH.exists()
     assert CASES_PATH.with_name("cases_v1.json").exists()
     assert CASES_PATH.with_name("cases_v2.json").exists()
+    assert CASES_PATH.with_name("cases_v3.json").exists()
     # v2 把搜索次数移出及格判定，考卷里不再写 max_searches
     assert all("max_searches" not in case["expect"] for case in cases)
 
@@ -291,7 +292,7 @@ def test_multi_turn_keyword_rejects_generic_time_and_accepts_real_answer():
     assert result["failure_type"] == "answer_contract"
     assert "回答要求：回应营业时间/核实方式" in failed_names(result)
 
-    real_answer = "刚才的第二家是乙店，营业到晚上 22 点，建议出发前电话确认一下。"
+    real_answer = "刚才的第二家（老王面馆）营业到晚上 22 点，建议出发前电话确认一下。"
     result = score_case(case, real_answer, [llm_event()])
     assert result["passed"] is True
 
@@ -326,6 +327,39 @@ def test_multi_turn_disowning_previous_recommendation_fails():
     assert result["passed"] is False
     assert "回答要求：指向第二家" not in failed_names(result)  # 提到了第二家，但被禁止内容拦住
     assert any(name.startswith("禁止出现：") for name in failed_names(result))
+
+
+def test_nonexistent_area_accepts_common_variants():
+    case = next(case for case in load_cases() if case["id"] == "nonexistent_area")
+    trace = [llm_event(), tool_event()]
+
+    # 4.1 真跑原话：“我没能搜到确切的店铺信息”，旧关键词表漏了“没能搜到”这个变体
+    variants = [
+        "说明：“月亮湾火星基地”我没能搜到确切的店铺信息，下面推荐的是附近的近似位置。",
+        "没找到你说的这个地点，建议先确认一下商圈名称。",
+        "这个地标附近搜不到相关餐厅，请确认位置。",
+        "抱歉，没能找到该地标附近的餐厅信息。",
+    ]
+    for answer in variants:
+        result = score_case(case, answer, trace)
+        assert result["passed"] is True, answer
+
+
+def test_multi_turn_rejects_placeholder_excuse():
+    case = next(case for case in load_cases() if case["id"] == "multi_turn_followup")
+    # 4.1 真跑原话：把上一轮推荐说成占位示例/是我编的（同时 0 次搜索却声称搜了下）
+    answer = (
+        "搜了下“老王面馆 国贸”，结果只有某酒店，没找到名为“老王面馆”的餐厅。\n"
+        "需要说明一下：我前面给出的老张家常菜、老王面馆、轻食工坊其实是占位示例，"
+        "当时并没有实际搜索到具体店铺，是我编的，这点我做得不对。"
+        "所以现在也没法确认“第二家”的营业时间。"
+    )
+    result = score_case(case, answer, [llm_event()])
+
+    assert result["passed"] is False
+    assert result["failure_type"] == "forbidden_content"
+    assert "禁止出现：占位示例" in failed_names(result)
+    assert "禁止出现：是我编的" in failed_names(result)
 
 
 def test_validate_cases_catches_problems():

@@ -348,7 +348,7 @@ def test_main_runs_offline_with_injected_runner(tmp_path, capsys):
 
     report = json.loads(output.read_text(encoding="utf-8"))
     assert report["version"] == 2
-    assert report["cases_version"] == 3
+    assert report["cases_version"] == 4
     assert report["summary"]["total"] == 1
     assert report["summary"]["passed"] == 1
     assert report["selection"] == {"case": [], "limit": 1}
