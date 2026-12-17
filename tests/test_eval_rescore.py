@@ -136,7 +136,7 @@ def test_rescore_main_prints_and_saves_report(tmp_path, capsys):
     assert "通过率 100.0%" in printed
     assert "达标率 100.0%" in printed
     saved = json.loads(output.read_text(encoding="utf-8"))
-    assert saved["cases_version"] == 2
+    assert saved["cases_version"] == 3
     assert saved["summary"]["passed"] == 1
     assert saved["source_report"] == str(report_path)
     assert saved["results"][0]["efficiency"]["ok"] is True

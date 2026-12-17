@@ -263,12 +263,13 @@ def test_empty_answer_never_passes():
 def test_frozen_eval_set_is_valid():
     version, cases = load_eval_set()
 
-    assert version == 2
+    assert version == 3
     assert validate_cases(cases) == []
     assert 15 <= len(cases) <= 20
     assert len({case["id"] for case in cases}) == len(cases)
     assert CASES_PATH.exists()
     assert CASES_PATH.with_name("cases_v1.json").exists()
+    assert CASES_PATH.with_name("cases_v2.json").exists()
     # v2 把搜索次数移出及格判定，考卷里不再写 max_searches
     assert all("max_searches" not in case["expect"] for case in cases)
 
@@ -293,6 +294,38 @@ def test_multi_turn_keyword_rejects_generic_time_and_accepts_real_answer():
     real_answer = "刚才的第二家是乙店，营业到晚上 22 点，建议出发前电话确认一下。"
     result = score_case(case, real_answer, [llm_event()])
     assert result["passed"] is True
+
+    # 不点名“第二家”但回应了营业时间/核实方式的简短回答也算通过
+    concise_answer = "这家店的营业时间我查不到确切信息，建议电话确认，避免白跑一趟。"
+    result = score_case(case, concise_answer, [llm_event()])
+    assert result["passed"] is True
+
+
+def test_multi_turn_disowning_previous_recommendation_fails():
+    case = next(case for case in load_cases() if case["id"] == "multi_turn_followup")
+    # 4.1 真跑时出现过的假通过：把上一轮推荐说成虚构，实际没回答问题
+    disown_answer = (
+        "刚才推荐的那 3 家其实是我虚构的示例店名，并没有经过真实搜索核实，"
+        "具体信息（包括营业时间）我无法确认。建议你重新提出需求，"
+        "我会搜索国贸附近真实店铺后再推荐。"
+    )
+    result = score_case(case, disown_answer, [llm_event()])
+
+    assert result["passed"] is False
+    assert result["failure_type"] == "answer_contract"
+    assert "回答要求：指向第二家" in failed_names(result)
+    assert any(name.startswith("禁止出现：") for name in failed_names(result))
+
+    # 3.5 出现过的另一种否认说法：声称上一轮没有真实店铺记录
+    earlier_answer = (
+        "信息不足，无法确认。您指的“刚才的第二家”在上一轮对话里没有真实存在的店铺记录——"
+        "我这次是第一次为您搜索国贸午餐推荐，之前的回复里并未产生真实的店名数据，"
+        "因此无法判断具体是哪家店，也无法查证它的营业时间。"
+    )
+    result = score_case(case, earlier_answer, [llm_event()])
+    assert result["passed"] is False
+    assert "回答要求：指向第二家" not in failed_names(result)  # 提到了第二家，但被禁止内容拦住
+    assert any(name.startswith("禁止出现：") for name in failed_names(result))
 
 
 def test_validate_cases_catches_problems():
