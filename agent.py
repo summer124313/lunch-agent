@@ -10,7 +10,7 @@ from pathlib import Path
 import requests
 from dotenv import load_dotenv
 
-from tools import SEARCH_TOOL, web_search
+from tools import SEARCH_TOOL, SEARCH_UNAVAILABLE_PREFIX, web_search
 
 load_dotenv(Path(__file__).with_name(".env"))
 
@@ -46,6 +46,17 @@ class AgentError(RuntimeError):
         super().__init__(user_message)
         self.user_message = user_message
         self.trace = trace or []
+
+
+SEARCH_UNAVAILABLE_HINT = (
+    "抱歉，搜索服务这次不可用（可能是 API key 失效或账户余额不足），"
+    "我现在没法查到真实店铺信息，不能凭空推荐。"
+    "请稍后再试；如果一直失败，请检查 .env 里的搜索配置或账户余额。"
+)
+
+
+class SearchUnavailableError(AgentError):
+    """搜索服务不可用（401/402/403）：继续搜也没用，直接体面失败。"""
 
 
 MAX_ATTEMPTS = 3             # 首次 + 最多重试 2 次
@@ -292,7 +303,8 @@ def run_agent(
     搜索有代码层硬预算：每一轮最多真正执行 max_searches_per_step 个搜索，
     整次对话最多执行 max_searches 次成功搜索；预算用完后不再让模型继续搜，
     而是走“强制收尾”：明确要求它基于已有信息直接给出最终建议。
-    “搜索失败：...”不算成功搜索，不占预算。
+    “搜索失败：...”不算成功搜索，不占预算；如果搜索返回“搜索服务不可用：...”
+    （key 错/欠费/无权限），不再继续循环，直接抛 SearchUnavailableError 体面失败。
 
     首次推荐还有“必搜兜底”：一次成功搜索都没有，模型却直接给出具体店铺推荐时，
     先提醒它调用搜索重来一次；提醒后仍不搜，就返回诚实兜底，不展示编造的推荐。
@@ -436,6 +448,15 @@ def run_agent(
                         seen_queries.add(query)
                         executed_this_step += 1
                         result = web_search(query)
+                        if result.startswith(SEARCH_UNAVAILABLE_PREFIX):
+                            # key 错/欠费/无权限：让模型继续搜只会空转烧 token，直接体面失败
+                            trace.append(
+                                _tool_event(
+                                    step, name, started,
+                                    query=query, result=result, error="search_unavailable",
+                                )
+                            )
+                            raise SearchUnavailableError(SEARCH_UNAVAILABLE_HINT, trace)
                         if not result.startswith(SEARCH_FAILURE_PREFIX):
                             searches_done += 1
                         trace.append(

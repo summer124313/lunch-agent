@@ -13,6 +13,7 @@ from pathlib import Path
 
 CASES_PATH = Path(__file__).with_name("cases.json")
 SEARCH_FAILURE_PREFIX = "搜索失败："
+SEARCH_UNAVAILABLE_PREFIX = "搜索服务不可用："
 SEARCH_MODES = ("required", "optional", "forbidden")
 DEFAULT_MAX_STEPS = 4  # 与 run_agent 默认的 max_steps 对应，用来判断是否用满轮次被迫收尾
 EFFICIENCY_BUDGET = {
@@ -28,6 +29,7 @@ EFFICIENCY_LABELS = {
 
 FAILURE_LABELS = {
     "api_error": "接口/运行异常",
+    "search_unavailable": "搜索服务不可用",
     "truncated": "回答被截断",
     "content_filter": "回答被安全过滤",
     "missing_search": "该搜没搜",
@@ -60,6 +62,7 @@ def extract_metrics(trace: list[dict] | None) -> dict:
 
     successful_searches = 0
     failed_searches = 0
+    search_unavailable = 0
     duplicate_queries = 0
     tool_errors = 0
     for event in tool_events:
@@ -67,12 +70,19 @@ def extract_metrics(trace: list[dict] | None) -> dict:
             tool_errors += 1
             if event.get("error") == "duplicate_query":
                 duplicate_queries += 1
+            elif event.get("error") == "search_unavailable":
+                # 搜索服务不可用（key 错/欠费/无权限）：也算一次失败的搜索尝试
+                failed_searches += 1
+                search_unavailable += 1
             continue
         if event.get("name") != "web_search":
             continue
         result = str(event.get("result") or "")
-        # 搜索函数不抛异常，HTTP 失败会以“搜索失败：”开头作为正常结果返回，这里要单独区分
-        if result.startswith(SEARCH_FAILURE_PREFIX):
+        # 搜索函数不抛异常，HTTP 失败会以“搜索失败：/搜索服务不可用：”开头作为正常结果返回
+        if result.startswith(SEARCH_UNAVAILABLE_PREFIX):
+            failed_searches += 1
+            search_unavailable += 1
+        elif result.startswith(SEARCH_FAILURE_PREFIX):
             failed_searches += 1
         else:
             successful_searches += 1
@@ -97,6 +107,7 @@ def extract_metrics(trace: list[dict] | None) -> dict:
         "llm_calls": len(llm_events),
         "successful_searches": successful_searches,
         "failed_searches": failed_searches,
+        "search_unavailable": search_unavailable,
         "duplicate_queries": duplicate_queries,
         "tool_errors": tool_errors,
         "llm_errors": sum(1 for e in llm_events if not e.get("ok")),
@@ -160,6 +171,9 @@ def _classify_failure(checks: list[dict], metrics: dict, run_error: str) -> str:
         return "truncated"
     if metrics.get("filtered") or run_error == "ResponseBlocked":
         return "content_filter"
+    if metrics.get("search_unavailable") or run_error == "SearchUnavailableError":
+        # 搜索服务不可用（欠费/key 失效等）：不是 Agent 没搜，也不是模型调用异常
+        return "search_unavailable"
     if "run_ok" in failed_names:
         return "api_error"
     if "search_required" in failed_names:

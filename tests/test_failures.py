@@ -1,6 +1,7 @@
 """失败处理：失败要明确报出来，上游原文不上页面，只把标准字段回填进历史。"""
 
 import json
+import time
 
 import agent
 import pytest
@@ -115,6 +116,8 @@ def test_tool_failure_message_does_not_leak_raw_response(monkeypatch):
         tools.requests, "post",
         lambda *args, **kwargs: FakeResponse(502, "<html>bad gateway secret-body</html>"),
     )
+    sleeps = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
 
     result = tools.web_search("北京国贸 午饭", count=3)
 
@@ -122,3 +125,4 @@ def test_tool_failure_message_does_not_leak_raw_response(monkeypatch):
     assert "HTTP 502" in result
     assert "secret-body" not in result
     assert "<html>" not in result
+    assert len(sleeps) == tools.SEARCH_MAX_ATTEMPTS - 1  # 502 是临时故障，重试过

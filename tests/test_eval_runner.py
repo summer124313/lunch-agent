@@ -125,6 +125,30 @@ def test_run_case_catches_agent_error_and_keeps_trace():
     assert result["trace"] == trace
 
 
+def test_run_case_keeps_search_unavailable_error_name():
+    from agent import SearchUnavailableError
+
+    trace = [
+        {"type": "llm", "step": 1, "duration_ms": 50, "ok": True, "finish_reason": "tool_calls"},
+        {
+            "type": "tool", "step": 1, "name": "web_search", "duration_ms": 30,
+            "ok": False, "error": "search_unavailable",
+            "result": "搜索服务不可用：搜索接口返回 HTTP 402（账户余额不足），暂时无法查询真实店铺信息。",
+        },
+    ]
+
+    def runner(case):
+        raise SearchUnavailableError("搜索服务不可用", trace)
+
+    result = run_case(make_case("a"), runner)
+
+    assert result["passed"] is False
+    assert result["error"] == "SearchUnavailableError"
+    assert result["failure_type"] == "search_unavailable"
+    assert result["failure_label"] == "搜索服务不可用"
+    assert result["trace"] == trace
+
+
 def test_run_case_catches_unexpected_exception():
     def runner(case):
         raise ValueError("boom")

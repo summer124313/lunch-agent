@@ -362,6 +362,34 @@ def test_multi_turn_rejects_placeholder_excuse():
     assert "禁止出现：是我编的" in failed_names(result)
 
 
+def test_search_unavailable_is_classified_separately():
+    trace = [
+        llm_event(step=1),
+        tool_event(step=1, ok=False, error="search_unavailable"),
+    ]
+    result = score_case(make_case(FULL_EXPECT), "", trace, error="SearchUnavailableError")
+
+    assert result["passed"] is False
+    assert result["failure_type"] == "search_unavailable"
+    assert result["failure_label"] == "搜索服务不可用"
+    assert "search_required" in failed_names(result)  # 没搜成，但不该被误读成“该搜没搜”
+    assert result["metrics"]["failed_searches"] == 1
+    assert result["metrics"]["search_unavailable"] == 1
+
+
+def test_unavailable_result_text_is_counted_as_search_unavailable():
+    trace = [
+        tool_event(
+            result="搜索服务不可用：搜索接口返回 HTTP 402（账户余额不足），暂时无法查询真实店铺信息。"
+        )
+    ]
+    metrics = extract_metrics(trace)
+
+    assert metrics["successful_searches"] == 0
+    assert metrics["failed_searches"] == 1
+    assert metrics["search_unavailable"] == 1
+
+
 def test_validate_cases_catches_problems():
     cases = load_cases()
     broken = copy.deepcopy(cases)

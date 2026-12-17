@@ -42,7 +42,7 @@ def run_case(case: dict, runner=None) -> dict:
     try:
         answer, trace = runner(case)
     except AgentError as exc:
-        error = "AgentError"
+        error = exc.__class__.__name__  # 保留子类名（如 SearchUnavailableError），方便失败分类
         trace = exc.trace
     except Exception as exc:  # 未预期异常也要记下来，其余案例继续跑
         error = exc.__class__.__name__
