@@ -51,6 +51,9 @@ class AgentError(RuntimeError):
 MAX_ATTEMPTS = 3             # 首次 + 最多重试 2 次
 BACKOFF_SECONDS = 1.0        # 退避基数：第 1 次等 1 秒，第 2 次等 2 秒
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+MAX_SEARCHES = 4             # 整次对话最多成功的搜索次数（与评测效率预算对齐）
+MAX_SEARCHES_PER_STEP = 2    # 每一轮模型决策最多真正执行的搜索次数
+SEARCH_FAILURE_PREFIX = "搜索失败："  # 与 tools.web_search 的失败文案和评测口径一致
 SYSTEM_PROMPT = """你是一个午餐推荐助手，任务是帮用户快速决定今天中午吃什么。
 
 今天是：{today}
@@ -244,11 +247,17 @@ def run_agent(
     city: str,
     area: str,
     max_steps: int = 4,
+    max_searches: int = MAX_SEARCHES,
+    max_searches_per_step: int = MAX_SEARCHES_PER_STEP,
 ) -> tuple[str, list[dict]]:
     """跑完整个 Agent 循环，返回（最终回答, trace）。
 
     trace 是结构化事件列表：每调一次模型记一条 type="llm"，每处理一次工具调用记一条
     type="tool"；每条都带 step、duration_ms、ok，失败时带 error（错误类型/错误码）。
+
+    搜索有代码层硬预算：每一轮最多真正执行 max_searches_per_step 个搜索，
+    整次对话最多执行 max_searches 次成功搜索；预算用完后不再把搜索工具交给模型。
+    “搜索失败：...”不算成功搜索，不占预算。
     """
     messages = [
         {"role": "system", "content": build_system_prompt(city, area)},
@@ -256,14 +265,16 @@ def run_agent(
     ]
     trace: list[dict] = []
     seen_queries: set[str] = set()
+    searches_done = 0
 
     city_text = _clean(city)
     area_text = _clean(area)
 
     for step in range(1, max_steps + 1):
         started = _clock()
+        tools = [SEARCH_TOOL] if searches_done < max_searches else None
         try:
-            message, meta = call_mimo(messages, tools=[SEARCH_TOOL])
+            message, meta = call_mimo(messages, tools=tools)
         except TruncatedResponse:
             trace.append(_llm_event(step, started, error="TruncatedResponse"))
             return TRUNCATED_HINT, trace
@@ -290,6 +301,7 @@ def run_agent(
         clean_message = _clean_assistant_message(message)
         messages.append(clean_message)
 
+        executed_this_step = 0
         for call in clean_message.get("tool_calls") or []:
             call_id = call.get("id") or f"call_{uuid.uuid4().hex[:8]}"
             call["id"] = call_id  # 保证 tool 消息能对上
@@ -342,9 +354,34 @@ def run_agent(
                                 query=query, result=result, error="duplicate_query",
                             )
                         )
+                    elif executed_this_step >= max_searches_per_step:
+                        result = (
+                            f"这一轮的搜索次数已达上限（最多 {max_searches_per_step} 个），"
+                            "这次没有执行搜索。请先看已有结果，信息够用就直接回答。"
+                        )
+                        trace.append(
+                            _tool_event(
+                                step, name, started,
+                                query=query, result=result, error="step_search_limit",
+                            )
+                        )
+                    elif searches_done >= max_searches:
+                        result = (
+                            f"整次对话的成功搜索次数已达上限（最多 {max_searches} 次），"
+                            "这次没有执行搜索。请直接基于已有结果回答，信息不足就如实说明。"
+                        )
+                        trace.append(
+                            _tool_event(
+                                step, name, started,
+                                query=query, result=result, error="total_search_limit",
+                            )
+                        )
                     else:
                         seen_queries.add(query)
+                        executed_this_step += 1
                         result = web_search(query)
+                        if not result.startswith(SEARCH_FAILURE_PREFIX):
+                            searches_done += 1
                         trace.append(
                             _tool_event(step, name, started, query=query, result=result)
                         )
