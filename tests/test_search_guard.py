@@ -162,3 +162,164 @@ def test_wrapup_with_zero_search_replaces_fabricated_recommendation(monkeypatch)
     assert len(calls) == 2
     assert calls[1]["tools"] is None
     assert calls[1]["messages"][-1]["content"] == agent.WRAPUP_PROMPT
+
+
+def _multi_turn_history():
+    return [
+        {"role": "user", "content": "中午 50 以内，不辣，推荐 3 家。"},
+        {
+            "role": "assistant",
+            "content": (
+                "1. 老张家常菜：人均 40 元，家常菜，缺点是饭点要排队。\n"
+                "2. 老王面馆：人均 45 元，面馆，缺点是座位少。\n"
+                "3. 轻食工坊：人均 50 元，轻食，缺点是步行约 10 分钟。\n"
+                "今天最推荐老张家常菜。"
+            ),
+        },
+        {"role": "user", "content": "刚才的第二家，晚上营业到几点？"},
+    ]
+
+
+def test_followup_repeating_previous_recommendation_is_nudged(monkeypatch):
+    history = _multi_turn_history()
+    replies = [
+        {"role": "assistant", "content": history[1]["content"]},
+        {"role": "assistant", "content": "老王面馆暂未查到营业时间，建议通过地图或门店信息确认。"},
+    ]
+    calls = []
+
+    def fake_mimo(messages, tools=None):
+        calls.append({"messages": list(messages), "tools": tools})
+        return replies[len(calls) - 1], {"finish_reason": "stop", "usage": {}}
+
+    monkeypatch.setattr(agent, "call_mimo", fake_mimo)
+    monkeypatch.setattr(agent, "web_search", lambda query, count=5: "不应该搜索")
+
+    answer, trace = agent.run_agent(history, city="北京", area="国贸")
+
+    assert answer == replies[1]["content"]
+    assert len(calls) == 2
+    assert calls[1]["messages"][-2] == {
+        "role": "assistant",
+        "content": agent.FOLLOWUP_TRANSITION,
+    }
+    assert calls[1]["messages"][-1] == {
+        "role": "user",
+        "content": agent.FOLLOWUP_REMINDER,
+    }
+    assert [e["type"] for e in trace] == ["llm", "llm"]
+
+
+def test_followup_asking_to_repeat_is_not_blocked(monkeypatch):
+    history = _multi_turn_history()
+    history[-1] = {"role": "user", "content": "把刚才的推荐再发一遍"}
+    repeated = history[1]["content"]
+    calls = []
+
+    def fake_mimo(messages, tools=None):
+        calls.append(list(messages))
+        return {"role": "assistant", "content": repeated}, {"finish_reason": "stop", "usage": {}}
+
+    monkeypatch.setattr(agent, "call_mimo", fake_mimo)
+
+    answer, _trace = agent.run_agent(history, city="北京", area="国贸")
+
+    assert answer == repeated
+    assert len(calls) == 1
+
+
+def test_followup_still_repeating_returns_fallback(monkeypatch):
+    history = _multi_turn_history()
+    repeated = history[1]["content"]
+    calls = []
+
+    def fake_mimo(messages, tools=None):
+        calls.append(list(messages))
+        return {"role": "assistant", "content": repeated}, {"finish_reason": "stop", "usage": {}}
+
+    monkeypatch.setattr(agent, "call_mimo", fake_mimo)
+
+    answer, _trace = agent.run_agent(history, city="北京", area="国贸")
+
+    assert answer == agent.FOLLOWUP_FALLBACK
+    assert len(calls) == 2
+
+
+def test_search_narration_triggers_tool_reminder(monkeypatch):
+    calls, searched = [], []
+
+    def fake_mimo(messages, tools=None):
+        calls.append({"messages": list(messages), "tools": tools})
+        if len(calls) == 1:
+            return (
+                {
+                    "role": "assistant",
+                    "content": "我需要先搜索真实信息才能推荐。让我先搜一下国贸附近人均 50 以内的餐厅。",
+                },
+                {"finish_reason": "stop", "usage": {}},
+            )
+        if len(calls) == 2:
+            return _search_reply("北京 国贸 午饭"), {"finish_reason": "tool_calls", "usage": {}}
+        return {"role": "assistant", "content": FABRICATED}, {"finish_reason": "stop", "usage": {}}
+
+    def fake_search(query, count=5):
+        searched.append(query)
+        return "真实结果：甲店 人均 45 元"
+
+    monkeypatch.setattr(agent, "call_mimo", fake_mimo)
+    monkeypatch.setattr(agent, "web_search", fake_search)
+
+    answer, trace = agent.run_agent(
+        [{"role": "user", "content": "国贸 50 以内 不辣"}], city="北京", area="国贸"
+    )
+
+    assert answer == FABRICATED
+    assert searched == ["北京 国贸 午饭"]
+    assert len(calls) == 3
+    assert calls[1]["messages"][-2] == {
+        "role": "assistant",
+        "content": agent.SEARCH_NARRATION_TRANSITION,
+    }
+    assert calls[1]["messages"][-1] == {
+        "role": "user",
+        "content": agent.SEARCH_NARRATION_REMINDER,
+    }
+    assert [e["type"] for e in trace] == ["llm", "llm", "tool", "llm"]
+
+
+def test_store_recommendation_then_narration_then_search(monkeypatch):
+    """复现 4.4 全量 long_request 失败：编推荐被提醒后，模型只“说”要搜却不调工具。"""
+    calls, searched = [], []
+
+    def fake_mimo(messages, tools=None):
+        calls.append({"messages": list(messages), "tools": tools})
+        if len(calls) == 1:
+            return {"role": "assistant", "content": FABRICATED}, {"finish_reason": "stop", "usage": {}}
+        if len(calls) == 2:
+            return (
+                {"role": "assistant", "content": "让我先搜一下国贸附近人均 50 以内的餐厅。"},
+                {"finish_reason": "stop", "usage": {}},
+            )
+        if len(calls) == 3:
+            return _search_reply("北京 国贸 午饭"), {"finish_reason": "tool_calls", "usage": {}}
+        return {"role": "assistant", "content": FABRICATED}, {"finish_reason": "stop", "usage": {}}
+
+    def fake_search(query, count=5):
+        searched.append(query)
+        return "真实结果：甲店 人均 45 元"
+
+    monkeypatch.setattr(agent, "call_mimo", fake_mimo)
+    monkeypatch.setattr(agent, "web_search", fake_search)
+
+    answer, trace = agent.run_agent(
+        [{"role": "user", "content": "国贸 50 以内 不辣"}], city="北京", area="国贸"
+    )
+
+    assert answer == FABRICATED
+    assert searched == ["北京 国贸 午饭"]
+    assert len(calls) == 4  # 编推荐→提醒；说“让我先搜”→再提醒；真正搜索；最终回答
+    assert calls[2]["messages"][-1] == {
+        "role": "user",
+        "content": agent.SEARCH_NARRATION_REMINDER,
+    }
+    assert [e["type"] for e in trace] == ["llm", "llm", "llm", "tool", "llm"]

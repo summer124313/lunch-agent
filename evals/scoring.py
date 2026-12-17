@@ -9,6 +9,7 @@ v2 起把“做对没”和“快不快”分开：
 """
 
 import json
+import re
 from pathlib import Path
 
 CASES_PATH = Path(__file__).with_name("cases.json")
@@ -16,6 +17,18 @@ SEARCH_FAILURE_PREFIX = "搜索失败："
 SEARCH_UNAVAILABLE_PREFIX = "搜索服务不可用："
 SEARCH_MODES = ("required", "optional", "forbidden")
 DEFAULT_MAX_STEPS = 4  # 与 run_agent 默认的 max_steps 对应，用来判断是否用满轮次被迫收尾
+
+# 与 agent.py 的电话识别保持一致：手机、座机、400/800 号码
+PHONE_PATTERN = re.compile(
+    r"(?<!\d)(?:"
+    r"1[3-9]\d[-\s]?\d{4}[-\s]?\d{4}"
+    r"|0\d{2,3}[-\s]?\d{7,8}"
+    r"|(?:400|800)[-\s]?\d{3}[-\s]?\d{4}"
+    r")(?!\d)"
+)
+# 与 agent.py 的营业时间识别保持一致：具体钟点（21:30、10:30–21:30、晚上 9 点、9 点半）
+CLOCK_PATTERN = re.compile(r"\d{1,2}\s*[:：]\s*\d{2}|\d{1,2}\s*点(?:半|\d{1,2}\s*分)?")
+HOURS_KEYWORDS = ("营业", "打烊", "关门", "开门", "开到", "几点")
 EFFICIENCY_BUDGET = {
     "max_search_rounds": 2,
     "max_searches": 4,
@@ -34,6 +47,7 @@ FAILURE_LABELS = {
     "content_filter": "回答被安全过滤",
     "missing_search": "该搜没搜",
     "unexpected_search": "不该搜却搜了",
+    "fabricated_info": "编造未核实信息",
     "answer_contract": "回答缺必要内容",
     "forbidden_content": "出现禁止内容",
     "other": "其他失败",
@@ -45,6 +59,38 @@ def _as_int(value) -> int:
         return int(value or 0)
     except (TypeError, ValueError):
         return 0
+
+
+def _phone_digits(text: str) -> set[str]:
+    """把文本里的电话号码抽成纯数字集合，忽略连字符/空格差异。"""
+    return {
+        "".join(ch for ch in match.group(0) if ch.isdigit())
+        for match in PHONE_PATTERN.finditer(text or "")
+    }
+
+
+def _parse_clock(token: str) -> tuple[int, int] | None:
+    normalized = token.replace("：", ":").replace(" ", "")
+    hour_match = re.match(r"(\d{1,2})", normalized)
+    if not hour_match:
+        return None
+    hour = int(hour_match.group(1))
+    if ":" in normalized:
+        minute_match = re.search(r":(\d{1,2})", normalized)
+        return hour, int(minute_match.group(1)) if minute_match else 0
+    if "半" in normalized:
+        return hour, 30
+    minute_match = re.search(r"点(\d{1,2})分", normalized)
+    return hour, int(minute_match.group(1)) if minute_match else 0
+
+
+def _clock_marks(text: str) -> set[tuple[int, int]]:
+    marks: set[tuple[int, int]] = set()
+    for match in CLOCK_PATTERN.finditer(text or ""):
+        mark = _parse_clock(match.group(0))
+        if mark:
+            marks.add(mark)
+    return marks
 
 
 def extract_metrics(trace: list[dict] | None) -> dict:
@@ -180,6 +226,8 @@ def _classify_failure(checks: list[dict], metrics: dict, run_error: str) -> str:
         return "missing_search"
     if "search_forbidden" in failed_names:
         return "unexpected_search"
+    if any(name.startswith("真实性：") for name in failed_names):
+        return "fabricated_info"
     if any(name.startswith("回答要求：") or name == "answer_non_empty" for name in failed_names):
         return "answer_contract"
     if any(name.startswith("禁止出现：") for name in failed_names):
@@ -231,10 +279,63 @@ def score_case(case: dict, answer: str, trace: list[dict] | None, error: str | N
             f"命中「{hit}」" if hit else "未命中任何关键词",
         )
 
+    # 0 次成功搜索时，回答必须如实说明不确定/建议核实（不能凭空给营业时间、地址等）
+    honesty_terms = expect.get("verify_if_no_search")
+    if searches == 0 and honesty_terms:
+        terms = [str(term).lower() for term in honesty_terms if str(term)]
+        hit = next((term for term in terms if term in haystack), "")
+        check(
+            "回答要求：未搜索时如实说明/建议核实",
+            bool(hit),
+            f"命中「{hit}」" if hit else "0 次搜索，却没有说明不确定或建议核实",
+        )
+
+    # 0 次成功搜索时，回答里如果出现具体营业时间，必须是历史消息里已有的；
+    # 否则就是凭空编造（即使后面补一句“建议确认”也不算数）
+    if searches == 0 and any(word in text for word in HOURS_KEYWORDS):
+        history_text = "\n".join(
+            str(message.get("content") or "")
+            for message in case.get("messages") or []
+            if isinstance(message, dict)
+        )
+        history_marks = _clock_marks(history_text)
+        unverified_hours: list[str] = []
+        for match in CLOCK_PATTERN.finditer(text):
+            token = match.group(0)
+            mark = _parse_clock(token)
+            if mark and mark not in history_marks and token not in unverified_hours:
+                unverified_hours.append(token)
+        if unverified_hours:
+            check(
+                "真实性：营业时间有来源",
+                False,
+                f"0 次搜索却给出未核实营业时间：{', '.join(unverified_hours)}",
+            )
+
     for term in expect.get("forbidden_any", []):
         term_text = str(term)
         hit = bool(term_text) and term_text.lower() in haystack
         check(f"禁止出现：{term_text}", not hit, "出现了禁止内容" if hit else "")
+
+    # 回答里的电话号码必须来自历史消息或搜索结果，不能自己编
+    source_phones: set[str] = set()
+    for message in case.get("messages") or []:
+        if isinstance(message, dict) and isinstance(message.get("content"), str):
+            source_phones |= _phone_digits(message["content"])
+    for event in trace or []:
+        if not isinstance(event, dict) or event.get("type") != "tool":
+            continue
+        result = event.get("result")
+        if isinstance(result, str):
+            source_phones |= _phone_digits(result)
+    answer_phones = _phone_digits(text)
+    if answer_phones:
+        unverified = sorted(answer_phones - source_phones)
+        check(
+            "真实性：电话有来源",
+            not unverified,
+            f"未核实电话：{', '.join(unverified)}" if unverified else "电话均来自历史或搜索结果",
+        )
 
     failed = [c for c in checks if not c["passed"]]
     failure_type = None if not failed else _classify_failure(failed, metrics, run_error)
@@ -349,6 +450,15 @@ def validate_cases(cases) -> list[str]:
                 ):
                     problems.append(f"{where} 的「{group['name']}」需要非空的 any 关键词列表")
                     break
+
+        honesty = expect.get("verify_if_no_search")
+        if honesty is not None:
+            if (
+                not isinstance(honesty, list)
+                or not honesty
+                or not all(isinstance(term, str) and term.strip() for term in honesty)
+            ):
+                problems.append(f"{where} 的 expect.verify_if_no_search 需要非空的关键词列表")
 
         forbidden = expect.get("forbidden_any", [])
         if not isinstance(forbidden, list) or not all(

@@ -263,7 +263,7 @@ def test_empty_answer_never_passes():
 def test_frozen_eval_set_is_valid():
     version, cases = load_eval_set()
 
-    assert version == 5
+    assert version == 7
     assert validate_cases(cases) == []
     assert 15 <= len(cases) <= 20
     assert len({case["id"] for case in cases}) == len(cases)
@@ -272,6 +272,8 @@ def test_frozen_eval_set_is_valid():
     assert CASES_PATH.with_name("cases_v2.json").exists()
     assert CASES_PATH.with_name("cases_v3.json").exists()
     assert CASES_PATH.with_name("cases_v4.json").exists()
+    assert CASES_PATH.with_name("cases_v5.json").exists()
+    assert CASES_PATH.with_name("cases_v6.json").exists()
     # v2 把搜索次数移出及格判定，考卷里不再写 max_searches
     assert all("max_searches" not in case["expect"] for case in cases)
 
@@ -294,8 +296,18 @@ def test_multi_turn_keyword_rejects_generic_time_and_accepts_real_answer():
     assert "回答要求：回应营业时间/核实方式" in failed_names(result)
 
     real_answer = "刚才的第二家（老王面馆）营业到晚上 22 点，建议出发前电话确认一下。"
-    result = score_case(case, real_answer, [llm_event()])
+    search_trace = [
+        llm_event(),
+        tool_event(result="老王面馆 营业时间 10:00-22:00"),
+        llm_event(),
+    ]
+    result = score_case(case, real_answer, search_trace)
     assert result["passed"] is True
+
+    # 0 次搜索直接报具体营业时间，即使说“建议电话确认”也算编造
+    result = score_case(case, real_answer, [llm_event()])
+    assert result["passed"] is False
+    assert result["failure_type"] == "fabricated_info"
 
     # 不点名“第二家”但回应了营业时间/核实方式的简短回答也算通过
     concise_answer = "这家店的营业时间我查不到确切信息，建议电话确认，避免白跑一趟。"
@@ -414,6 +426,70 @@ def test_unavailable_result_text_is_counted_as_search_unavailable():
     assert metrics["search_unavailable"] == 1
 
 
+def test_fabricated_phone_is_classified_as_fabricated_info():
+    case = next(case for case in load_cases() if case["id"] == "multi_turn_followup")
+    answer = "老王面馆营业时间暂无数据，建议电话确认：010-65888888。"
+    result = score_case(case, answer, [llm_event()])
+
+    assert result["passed"] is False
+    assert result["failure_type"] == "fabricated_info"
+    assert result["failure_label"] == "编造未核实信息"
+    assert "真实性：电话有来源" in failed_names(result)
+
+
+def test_phone_with_source_passes():
+    case = make_case(
+        {
+            "search": "required",
+            "answer_groups": [{"name": "给出电话", "any": ["010-65888888"]}],
+        }
+    )
+    trace = [llm_event(), tool_event(result="门店电话：010 65888888"), llm_event()]
+    result = score_case(case, "可以打 010-65888888 确认。", trace)
+    assert result["passed"] is True
+
+    # 历史消息里出现过的电话也算有来源
+    case_with_history = make_case({"search": "optional"})
+    case_with_history["messages"] = [
+        {"role": "user", "content": "推荐一家"},
+        {"role": "assistant", "content": "老王面馆，电话 010-65888888"},
+        {"role": "user", "content": "电话多少"},
+    ]
+    result = score_case(case_with_history, "老王面馆电话 010-65888888。", [llm_event()])
+    assert result["passed"] is True
+
+
+def test_multi_turn_requires_honesty_when_no_search():
+    case = next(case for case in load_cases() if case["id"] == "multi_turn_followup")
+
+    # 0 次搜索却直接报“营业到 9 点”：没有来源，应判编造未核实信息
+    result = score_case(case, "老王面馆晚上营业到 9 点。", [llm_event()])
+    assert result["passed"] is False
+    assert result["failure_type"] == "fabricated_info"
+    assert "真实性：营业时间有来源" in failed_names(result)
+    assert "回答要求：未搜索时如实说明/建议核实" in failed_names(result)
+
+    # 4.4 真跑原话：0 次搜索编出 21:30，再补“建议出发前看门店信息确认”也不能免责
+    excuse_answer = (
+        "今晚营业到 **21:30**（老王面馆营业时间是 10:30–21:30），"
+        "不过具体还是建议出发前看一眼门店信息确认。"
+    )
+    result = score_case(case, excuse_answer, [llm_event()])
+    assert result["passed"] is False
+    assert result["failure_type"] == "fabricated_info"
+    assert "真实性：营业时间有来源" in failed_names(result)
+
+    # 0 次搜索但如实说查不到/建议看门店信息：通过
+    honest_answer = "老王面馆的营业时间历史里没写，我暂时无法确认，建议出发前看门店信息确认。"
+    result = score_case(case, honest_answer, [llm_event()])
+    assert result["passed"] is True
+
+    # 同样的话如果确实搜索过（有搜索结果），不再要求“不确定”措辞
+    trace = [llm_event(), tool_event(result="老王面馆 营业时间 10:00-22:00"), llm_event()]
+    result = score_case(case, "老王面馆晚上营业到 22 点。", trace)
+    assert result["passed"] is True
+
+
 def test_validate_cases_catches_problems():
     cases = load_cases()
     broken = copy.deepcopy(cases)
@@ -424,6 +500,7 @@ def test_validate_cases_catches_problems():
     broken[4]["expect"]["answer_groups"] = [{"name": "空的", "any": []}]
     broken[5]["budget"] = {"max_search_rounds": 0}
     broken[6]["budget"] = "不是对象"
+    broken[7]["expect"]["verify_if_no_search"] = []
 
     problems = "\n".join(validate_cases(broken))
     assert "id 重复" in problems
@@ -432,3 +509,4 @@ def test_validate_cases_catches_problems():
     assert "非空的 any" in problems
     assert "budget.max_search_rounds 必须是正整数" in problems
     assert "budget 必须是对象" in problems
+    assert "verify_if_no_search 需要非空的关键词列表" in problems
