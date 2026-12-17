@@ -58,10 +58,14 @@ def test_zero_search_recommendation_triggers_reminder_then_search(monkeypatch):
     assert answer == FABRICATED
     assert searched == ["北京 国贸 午饭"]
     assert len(calls) == 3
-    # 提醒是额外追加的一条 user 消息，且提醒时仍然带着搜索工具
+    # 提醒前补了一条 assistant 过渡，再追加 user 提醒；提醒时仍然带着搜索工具
     assert calls[1]["messages"][-1] == {
         "role": "user",
         "content": agent.SEARCH_FIRST_REMINDER,
+    }
+    assert calls[1]["messages"][-2] == {
+        "role": "assistant",
+        "content": agent.SEARCH_FIRST_TRANSITION,
     }
     assert calls[1]["tools"] == [agent.SEARCH_TOOL]
     assert [e["type"] for e in trace] == ["llm", "llm", "tool", "llm"]

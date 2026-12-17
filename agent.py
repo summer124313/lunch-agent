@@ -286,6 +286,62 @@ WRAPUP_PROMPT = (
     "如果信息不足，请如实说明。"
 )
 
+MAX_HISTORY_MESSAGES = 8  # 最多把最近 8 条历史（约 4 轮）发给模型，避免越聊越长
+SEARCH_FIRST_TRANSITION = "（我需要先搜索核实真实店铺信息，不能直接推荐。）"
+WRAPUP_TRANSITION = "（我先把已经查到的信息整理一下。）"
+
+
+def _prepare_history(
+    user_messages: list[dict],
+    max_history_messages: int = MAX_HISTORY_MESSAGES,
+) -> list[dict]:
+    """整理多轮历史，保证发给模型的对话结构合法、长度可控。
+
+    - 只保留 role 是 user/assistant 且 content 非空的文本消息（system/tool 等一律丢弃）；
+    - 连续两条同角色只保留最新一条：典型场景是上次请求失败后用户重试，
+      历史里会留下两条连续 user，旧的那条没有回答，不该再带给模型；
+    - 只保留最近 max_history_messages 条；裁剪后如果第一条是 assistant 就丢掉，
+      保证历史从 user 开始、以 user 结尾。
+    """
+    cleaned: list[dict] = []
+    for item in user_messages or []:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        content = item.get("content")
+        if role not in ("user", "assistant") or not isinstance(content, str):
+            continue
+        content = content.strip()
+        if not content:
+            continue
+        if cleaned and cleaned[-1]["role"] == role:
+            cleaned[-1] = {"role": role, "content": content}
+        else:
+            cleaned.append({"role": role, "content": content})
+
+    # 必须以 user 结尾：异常输入末尾的 assistant 丢掉
+    while cleaned and cleaned[-1]["role"] != "user":
+        cleaned.pop()
+
+    if max_history_messages and max_history_messages > 0:
+        cleaned = cleaned[-max_history_messages:]
+
+    # 裁剪后必须以 user 开头
+    if cleaned and cleaned[0]["role"] != "user":
+        cleaned.pop(0)
+    return cleaned
+
+
+def _append_user_turn(messages: list[dict], content: str, transition: str) -> None:
+    """追加一条 user 指令；如果上一条也是 user，先补一条 assistant 过渡。
+
+    模型接口通常要求 user/assistant 交替出现；必搜提醒、强制收尾都可能紧跟在
+    user 消息后面，直接追加会变成连续两条 user。
+    """
+    if messages and messages[-1].get("role") == "user":
+        messages.append({"role": "assistant", "content": transition})
+    messages.append({"role": "user", "content": content})
+
 
 def run_agent(
     user_messages: list[dict],
@@ -294,11 +350,16 @@ def run_agent(
     max_steps: int = 4,
     max_searches: int = MAX_SEARCHES,
     max_searches_per_step: int = MAX_SEARCHES_PER_STEP,
+    max_history_messages: int = MAX_HISTORY_MESSAGES,
 ) -> tuple[str, list[dict]]:
     """跑完整个 Agent 循环，返回（最终回答, trace）。
 
     trace 是结构化事件列表：每调一次模型记一条 type="llm"，每处理一次工具调用记一条
     type="tool"；每条都带 step、duration_ms、ok，失败时带 error（错误类型/错误码）。
+
+    传入的历史会先经 _prepare_history 整理：只保留最近 max_history_messages 条、
+    过滤非法角色、合并连续同角色消息，保证发给模型的历史从 user 开始、以 user 结尾
+    且 user/assistant 交替。
 
     搜索有代码层硬预算：每一轮最多真正执行 max_searches_per_step 个搜索，
     整次对话最多执行 max_searches 次成功搜索；预算用完后不再让模型继续搜，
@@ -310,9 +371,12 @@ def run_agent(
     先提醒它调用搜索重来一次；提醒后仍不搜，就返回诚实兜底，不展示编造的推荐。
     多轮追问（历史里已有 assistant 回复）不触发该兜底，允许基于历史上下文直接回答。
     """
+    history = _prepare_history(user_messages, max_history_messages)
+    if not history:
+        raise ValueError("user_messages 里没有有效的用户消息")
     messages = [
         {"role": "system", "content": build_system_prompt(city, area)},
-        *user_messages,
+        *history,
     ]
     trace: list[dict] = []
     seen_queries: set[str] = set()
@@ -320,8 +384,7 @@ def run_agent(
     steps_used = 0
     search_nudged = False
     has_prior_assistant = any(
-        isinstance(item, dict) and item.get("role") == "assistant"
-        for item in user_messages
+        item.get("role") == "assistant" for item in history
     )
 
     city_text = _clean(city)
@@ -359,7 +422,9 @@ def run_agent(
             ):
                 if not search_nudged:
                     search_nudged = True
-                    messages.append({"role": "user", "content": SEARCH_FIRST_REMINDER})
+                    _append_user_turn(
+                        messages, SEARCH_FIRST_REMINDER, SEARCH_FIRST_TRANSITION
+                    )
                     continue
                 return UNVERIFIED_HINT, trace
             return answer, trace
@@ -476,7 +541,7 @@ def run_agent(
             break
 
     # 超过最大轮数或搜索预算用尽，强制收尾，避免无限搜索
-    messages.append({"role": "user", "content": WRAPUP_PROMPT})
+    _append_user_turn(messages, WRAPUP_PROMPT, WRAPUP_TRANSITION)
     final_step = steps_used + 1
     started = _clock()
     try:
