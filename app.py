@@ -10,6 +10,26 @@ from datetime import datetime
 from pathlib import Path
 
 import streamlit as st
+from dotenv import load_dotenv
+
+import access
+
+# set_page_config 必须是第一条 Streamlit 命令（早于访问 st.secrets）
+st.set_page_config(
+    page_title="午餐推荐助手",
+    page_icon="🍜",
+    layout="centered",
+)
+
+# 本地读 .env；Streamlit 社区云读 st.secrets。必须先同步到环境变量再导入
+# agent/tools，因为这两个模块在导入时就读取 key。
+load_dotenv(Path(__file__).with_name(".env"))
+try:
+    # load_if_toml_exists 在本地没有 secrets.toml 时静默返回 False，不会在页面报错
+    if st.secrets.load_if_toml_exists():
+        access.sync_secrets_to_env(st.secrets)
+except Exception:
+    pass
 
 from agent import AgentError, call_mimo, run_agent, summarize_trace
 
@@ -121,14 +141,8 @@ def _search_queries(trace: list[dict]) -> list[str]:
 
 
 def _debug_enabled() -> bool:
-    """调试工具默认隐藏；本地需要时设环境变量 AGENT_DEBUG_UI=1 或访问地址加 ?debug=1。"""
-    flag = os.getenv("AGENT_DEBUG_UI", "").strip().lower()
-    if flag in ("1", "true", "yes", "on"):
-        return True
-    try:
-        return str(st.query_params.get("debug", "")).strip().lower() in ("1", "true", "yes")
-    except Exception:
-        return False
+    """调试工具默认隐藏；只有本地显式设置 AGENT_DEBUG_UI=1 才显示（公网部署不要设）。"""
+    return access.debug_ui_enabled()
 
 
 def _preference_prompt(budget: int, taboo: str) -> str:
@@ -454,6 +468,50 @@ def _render_answer_actions(index: int) -> None:
     _render_feedback(index)
 
 
+def _handle_login() -> None:
+    expected = os.getenv("APP_PASSWORD", "").strip()
+    entered = str(st.session_state.get("auth_password") or "")
+    if access.check_password(expected, entered):
+        st.session_state.authed = True
+        st.session_state.auth_error = ""
+        st.session_state.auth_password = ""
+    else:
+        st.session_state.auth_error = "密码不对，请再试一次。"
+
+
+def _render_login_gate() -> None:
+    _left, center, _right = st.columns([1, 2, 1])
+    with center:
+        st.title("🍜 午餐推荐助手")
+        st.caption("内部体验页面，请输入访问密码。")
+        st.text_input(
+            "访问密码",
+            type="password",
+            key="auth_password",
+            on_change=_handle_login,
+            placeholder="请输入访问密码",
+        )
+        st.button(
+            "进入",
+            key="auth_submit",
+            on_click=_handle_login,
+            type="primary",
+            use_container_width=True,
+        )
+        if st.session_state.get("auth_error"):
+            st.error(str(st.session_state.auth_error))
+
+
+def _render_quota(slot) -> None:
+    limits = access.get_limits()
+    session_used = int(st.session_state.get("quota_session_used", 0))
+    daily_used = access.read_daily_usage()
+    slot.caption(
+        f"额度：本会话剩余 {max(0, limits['session'] - session_used)} 次 · "
+        f"今日全站剩余 {max(0, limits['daily'] - daily_used)} 次"
+    )
+
+
 def _reset_chat() -> None:
     st.session_state.messages = []
     st.session_state.pending_prompt = ""
@@ -465,12 +523,6 @@ def _reset_chat() -> None:
     st.session_state.feedback_done = {}
     st.session_state.location_notice = ""
 
-
-st.set_page_config(
-    page_title="午餐推荐助手",
-    page_icon="🍜",
-    layout="centered",
-)
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
@@ -494,6 +546,31 @@ if "feedback_done" not in st.session_state:
     st.session_state.feedback_done = {}
 if "location_notice" not in st.session_state:
     st.session_state.location_notice = ""
+if "authed" not in st.session_state:
+    st.session_state.authed = False
+if "auth_error" not in st.session_state:
+    st.session_state.auth_error = ""
+if "quota_session_used" not in st.session_state:
+    st.session_state.quota_session_used = 0
+
+# 登录门禁：必须配置 APP_PASSWORD，输对密码才能看到主界面
+expected_password = os.getenv("APP_PASSWORD", "").strip()
+if not expected_password:
+    st.error(
+        "服务还没有配置访问密码（APP_PASSWORD）。"
+        "请在 .env 或部署平台的 Secrets 里设置后重启。"
+    )
+    st.stop()
+if not st.session_state.get("authed"):
+    _render_login_gate()
+    st.stop()
+missing_config = access.missing_required_config()
+if missing_config:
+    st.error(
+        "服务还没有配置好：缺少 " + "、".join(missing_config) + "。"
+        "请在 .env 或部署平台的 Secrets 里填写后重启。"
+    )
+    st.stop()
 
 with st.sidebar:
     st.header("📍 你在哪？")
@@ -554,6 +631,16 @@ with st.sidebar:
         _reset_chat()
         st.rerun()
 
+    st.divider()
+    quota_slot = st.empty()
+    _render_quota(quota_slot)
+    if st.button("退出登录", key="logout", use_container_width=True):
+        st.session_state.authed = False
+        st.session_state.auth_password = ""
+        st.session_state.auth_error = ""
+        _reset_chat()
+        st.rerun()
+
     if _debug_enabled():
         with st.expander("调试工具"):
             if st.button("测试 MiMo 连接"):
@@ -599,6 +686,8 @@ st.markdown(_CSS, unsafe_allow_html=True)
 _render_hero(location, city_now)
 
 # 本轮输入可能来自：底部输入框 / 示例或偏好按钮 / 重新生成 / 失败重试
+quota_limits = access.get_limits()
+quota_notice = ""
 prompt = st.chat_input("例如：50 块以内，不吃辣，想吃饭", max_chars=MAX_PROMPT_CHARS)
 retry_mode = False
 if not prompt:
@@ -608,7 +697,14 @@ if not prompt:
     elif st.session_state.pending_regenerate:
         st.session_state.pending_regenerate = False
         messages = st.session_state.messages
-        if (
+        regenerate_reason = access.quota_block_reason(
+            st.session_state.get("quota_session_used", 0),
+            access.read_daily_usage(),
+            quota_limits,
+        )
+        if regenerate_reason:
+            quota_notice = access.quota_message(regenerate_reason, quota_limits)
+        elif (
             len(messages) >= 2
             and messages[-1].get("role") == "assistant"
             and messages[-2].get("role") == "user"
@@ -643,6 +739,23 @@ if len(prompt) > MAX_PROMPT_CHARS:
     prompt = ""
 elif raw_prompt and not prompt:
     input_error = "请输入具体需求，例如预算、口味或想吃的类型。"
+
+# 调用额度护栏：先检查、再计数，超限时直接拦下，不发请求也不把消息写进历史
+if prompt:
+    block_reason = access.quota_block_reason(
+        st.session_state.get("quota_session_used", 0),
+        access.read_daily_usage(),
+        quota_limits,
+    )
+    if block_reason:
+        quota_notice = access.quota_message(block_reason, quota_limits)
+        prompt = ""
+    else:
+        st.session_state.quota_session_used = (
+            int(st.session_state.get("quota_session_used", 0)) + 1
+        )
+        access.increment_daily_usage()
+        _render_quota(quota_slot)
 
 # 重新生成/重试时用户消息已经在历史里，不重复追加也不重复显示
 if prompt and not retry_mode:
@@ -683,6 +796,8 @@ if st.session_state.get("location_notice"):
 
 if input_error:
     st.warning(input_error)
+if quota_notice:
+    st.warning(quota_notice)
 
 if prompt:
     # 新一轮或重试开始前，先清掉上一轮的失败提示

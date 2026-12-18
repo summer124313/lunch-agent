@@ -1,12 +1,19 @@
 """离线测试：用 Streamlit 的 AppTest 跑 app.py，不启动服务器、不联网。"""
 
+import atexit
 import json
+import shutil
+import tempfile
+import uuid
 from pathlib import Path
 
 import agent
 from streamlit.testing.v1 import AppTest
 
 APP_PATH = Path(__file__).resolve().parent.parent / "app.py"
+TEST_PASSWORD = "test-password"
+_TEST_TMP = Path(tempfile.mkdtemp(prefix="lunch_app_test_"))
+atexit.register(shutil.rmtree, _TEST_TMP, ignore_errors=True)
 
 
 def _llm_event(**overrides):
@@ -36,7 +43,46 @@ def _tool_event(query="北京 国贸 午饭", ok=True, **overrides):
     return event
 
 
-def _make_app(monkeypatch, responder):
+def _prepare_env(monkeypatch, **overrides):
+    """隔离测试环境：固定测试密码/假 key/独立额度文件，并阻止读取真实 .env。"""
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *args, **kwargs: False)
+    monkeypatch.setattr(
+        "streamlit.runtime.secrets.Secrets.load_if_toml_exists", lambda self: False
+    )
+    monkeypatch.setenv("APP_PASSWORD", TEST_PASSWORD)
+    monkeypatch.setenv("MIMO_API_KEY", "test-mimo-key")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-deepseek-key")
+    monkeypatch.setenv("AGENT_USAGE_PATH", str(_TEST_TMP / f"{uuid.uuid4().hex}.json"))
+    monkeypatch.delenv("AGENT_SESSION_LIMIT", raising=False)
+    monkeypatch.delenv("AGENT_DAILY_LIMIT", raising=False)
+    monkeypatch.delenv("AGENT_DEBUG_UI", raising=False)
+    for key, value in overrides.items():
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, str(value))
+
+
+def _login(app, password=TEST_PASSWORD):
+    app.run()
+    if "auth_password" in [item.key for item in app.text_input]:
+        app.text_input(key="auth_password").set_value(password)
+        app.button(key="auth_submit").click().run()
+    return app
+
+
+def _app_from_source(script, **kwargs):
+    """按 UTF-8 写临时文件再加载，避开 AppTest.from_string 的编码坑。
+
+    Streamlit 1.37 的 from_string 内部用系统默认编码写临时文件；
+    Windows 中文环境默认 GBK，源码里的 emoji 会直接 UnicodeEncodeError。
+    """
+    script_path = _TEST_TMP / f"app_{uuid.uuid4().hex}.py"
+    script_path.write_text(script, encoding="utf-8")
+    return AppTest.from_file(str(script_path), **kwargs)
+
+
+def _make_app(monkeypatch, responder, **env_overrides):
     """responder(messages, city, area) -> (answer, trace)；也可以直接抛异常。"""
     calls = []
 
@@ -47,7 +93,9 @@ def _make_app(monkeypatch, responder):
         return responder(messages, city, area)
 
     monkeypatch.setattr(agent, "run_agent", fake_run_agent)
+    _prepare_env(monkeypatch, **env_overrides)
     app = AppTest.from_file(str(APP_PATH), default_timeout=20)
+    _login(app)
     return app, calls
 
 
@@ -392,9 +440,12 @@ def test_debug_tools_shown_only_with_flag(monkeypatch):
     app.run()
     assert not any("测试 MiMo 连接" in button.label for button in app.button)
 
+    _prepare_env(monkeypatch)
     monkeypatch.setenv("AGENT_DEBUG_UI", "1")
-    debug_app = AppTest.from_file(str(APP_PATH), default_timeout=20)
-    debug_app.run()
+    debug_app = _app_from_source(
+        APP_PATH.read_text(encoding="utf-8"), default_timeout=20
+    )
+    _login(debug_app)
     assert any("测试 MiMo 连接" in button.label for button in debug_app.button)
 
 
