@@ -1,5 +1,6 @@
 """离线测试：用 Streamlit 的 AppTest 跑 app.py，不启动服务器、不联网。"""
 
+import json
 from pathlib import Path
 
 import agent
@@ -58,10 +59,13 @@ def test_home_shows_welcome_and_sample_prompts(monkeypatch):
     assert not app.exception
     assert calls == []
     assert app.session_state["messages"] == []
-    assert any("示例直接开始" in item.value for item in app.info)
+    assert any("示例直接开始" in item.value for item in app.markdown)
+    assert any("lunch-hero" in item.value for item in app.markdown)
     keys = [button.key for button in app.button]
     assert {"sample_0", "sample_1", "sample_2"} <= set(keys)
     assert "retry_turn" not in keys
+    # 调试工具默认隐藏，普通用户看不到
+    assert not any("测试 MiMo 连接" in button.label for button in app.button)
 
 
 def test_sample_click_sends_prompt_and_shows_deduped_search_caption(monkeypatch):
@@ -83,17 +87,17 @@ def test_sample_click_sends_prompt_and_shows_deduped_search_caption(monkeypatch)
     assert calls[0]["city"] == "北京"
     assert calls[0]["area"] == "国贸"
     assert calls[0]["messages"] == [
-        {"role": "user", "content": "国贸附近 50 块以内，不吃辣，想吃饭"}
+        {"role": "user", "content": "附近 50 块以内，不吃辣，想吃饭"}
     ]
     assert app.session_state["messages"] == [
-        {"role": "user", "content": "国贸附近 50 块以内，不吃辣，想吃饭"},
+        {"role": "user", "content": "附近 50 块以内，不吃辣，想吃饭"},
         {"role": "assistant", "content": "推荐老张面馆。"},
     ]
     assert any("推荐老张面馆。" in item.value for item in app.markdown)
     search_captions = [item.value for item in app.caption if "本次搜索" in item.value]
     assert search_captions == ["🔎 本次搜索：`国贸 午饭` ｜ `国贸 不辣 50`"]
     # 对话开始后，欢迎引导和示例按钮不再显示
-    assert not any("示例直接开始" in item.value for item in app.info)
+    assert not any("示例直接开始" in item.value for item in app.markdown)
 
 
 def test_chat_input_sends_prompt(monkeypatch):
@@ -194,8 +198,8 @@ def test_failure_survives_rerun_and_clears_after_new_prompt(monkeypatch):
     app.chat_input[0].set_value("国贸 40 午饭").run()
     assert any("搜索服务不可用" in item.value for item in app.error)
 
-    # 普通 rerun（改商圈）后，错误提示和重试按钮仍然在，不会因为刷新丢失
-    app.text_input(key="area").set_value("国贸").run()
+    # 普通 rerun（改偏好但不切位置）后，错误提示和重试按钮仍然在，不会因为刷新丢失
+    app.number_input(key="pref_budget").set_value(30).run()
     assert not app.exception
     assert any("搜索服务不可用" in item.value for item in app.error)
     assert "retry_turn" in [button.key for button in app.button]
@@ -223,7 +227,7 @@ def test_clear_chat_resets_messages_and_shows_welcome(monkeypatch):
 
     assert not app.exception
     assert app.session_state["messages"] == []
-    assert any("示例直接开始" in item.value for item in app.info)
+    assert any("示例直接开始" in item.value for item in app.markdown)
 
 
 def test_long_prompt_is_rejected_without_calling_agent(monkeypatch):
@@ -343,3 +347,140 @@ def test_regenerate_failure_removes_old_answer_and_offers_retry(monkeypatch):
     assert any("搜索服务不可用" in item.value for item in app.error)
     assert app.session_state["messages"] == [{"role": "user", "content": "国贸 40 午饭"}]
     assert "retry_turn" in [button.key for button in app.button]
+
+
+def test_location_change_clears_conversation(monkeypatch):
+    def responder(messages, city, area):
+        return "推荐 A 店。", [_llm_event()]
+
+    app, calls = _make_app(monkeypatch, responder)
+    app.run()
+    app.text_input(key="area").set_value("国贸").run()
+    app.chat_input[0].set_value("50 以内").run()
+    assert len(calls) == 1
+    assert app.session_state["messages"]
+
+    app.text_input(key="area").set_value("三里屯").run()
+
+    assert not app.exception
+    assert len(calls) == 1  # 切位置只清空，不会重新调用模型
+    assert app.session_state["messages"] == []
+    assert any("已为你清空对话" in item.value for item in app.info)
+    assert any("示例直接开始" in item.value for item in app.markdown)
+
+
+def test_city_banner_changes_with_city(monkeypatch):
+    app, _calls = _make_app(monkeypatch, lambda m, c, a: ("不应调用", []))
+    app.run()
+    beijing_hero = next(
+        item.value for item in app.markdown if item.value.startswith('<div class="lunch-hero"')
+    )
+    assert "当前位置：北京" in beijing_hero
+    assert "data:image/jpeg;base64," in beijing_hero
+
+    app.text_input(key="city").set_value("上海").run()
+    shanghai_hero = next(
+        item.value for item in app.markdown if item.value.startswith('<div class="lunch-hero"')
+    )
+    assert "当前位置：上海" in shanghai_hero
+    assert "data:image/jpeg;base64," in shanghai_hero
+    assert shanghai_hero != beijing_hero
+
+
+def test_debug_tools_shown_only_with_flag(monkeypatch):
+    app, _calls = _make_app(monkeypatch, lambda m, c, a: ("不应调用", []))
+    app.run()
+    assert not any("测试 MiMo 连接" in button.label for button in app.button)
+
+    monkeypatch.setenv("AGENT_DEBUG_UI", "1")
+    debug_app = AppTest.from_file(str(APP_PATH), default_timeout=20)
+    debug_app.run()
+    assert any("测试 MiMo 连接" in button.label for button in debug_app.button)
+
+
+def test_structured_answer_renders_recommendation_cards(monkeypatch):
+    answer = (
+        "按你的要求挑了 3 家：\n\n"
+        "**1. 谷田稻香·砂锅菜（IFC国际财源中心店）**\n"
+        "- 人均：约 33 元\n"
+        "- 评分：4.1 分\n"
+        "- 主打：现煲瓦锅饭、番茄牛腩煲\n"
+        "- 理由：砂锅配米饭，不辣很下饭。\n"
+        "- 缺点：饭点人多要拼桌。\n\n"
+        "**2. 桃园眷村（国贸商城店）**\n"
+        "- 人均：约 25–50 元\n"
+        "- 主打：肉臊饭团、咸豆浆\n"
+        "- 理由：地铁出来就到。\n\n"
+        "**3. 面条小馆**\n"
+        "- 人均：约 30 元\n"
+        "- 理由：平价管饱。\n\n"
+        "**今天最推荐：谷田稻香**——最符合你的预算。"
+    )
+
+    app, _calls = _make_app(monkeypatch, lambda m, c, a: (answer, [_llm_event()]))
+    app.run()
+    app.chat_input[0].set_value("50 以内不吃辣").run()
+
+    assert not app.exception
+    rendered = "\n".join(item.value for item in app.markdown)
+    assert rendered.count('class="lunch-card"') == 3
+    assert "谷田稻香·砂锅菜（IFC国际财源中心店）" in rendered
+    assert "💰 人均：约 33 元" in rendered
+    assert "⭐ 评分：4.1 分" in rendered
+    assert "🍽 主打" in rendered
+    assert "⚠️ 缺点" in rendered
+    outro = next(item.value for item in app.markdown if 'class="lunch-outro"' in item.value)
+    assert "今天最推荐" in outro and "<strong>今天最推荐" in outro
+    assert "今天最推荐" not in next(
+        item.value for item in app.markdown if "桃园眷村" in item.value
+    )
+    # 卡片只做展示，存进历史的仍然是原文，导出/重放不受影响
+    assert app.session_state["messages"][-1]["content"] == answer
+
+
+def test_answer_without_rating_does_not_show_rating_badge(monkeypatch):
+    answer = (
+        "**1. 老王面馆**\n"
+        "- 人均：约 28 元\n"
+        "- 理由：便宜管饱。\n\n"
+        "**2. 小李快餐**\n"
+        "- 人均：约 25 元\n"
+        "- 理由：出餐快。"
+    )
+    app, _calls = _make_app(monkeypatch, lambda m, c, a: (answer, [_llm_event()]))
+    app.run()
+    app.chat_input[0].set_value("30 以内").run()
+
+    assert not app.exception
+    rendered = "\n".join(item.value for item in app.markdown)
+    assert rendered.count('class="lunch-card"') == 2
+    assert "⭐" not in rendered  # 答案里没有评分，界面不会自己编一个
+
+
+def test_feedback_flow_writes_jsonl(monkeypatch, tmp_path):
+    feedback_file = tmp_path / "feedback.jsonl"
+    monkeypatch.setenv("AGENT_FEEDBACK_PATH", str(feedback_file))
+
+    def responder(messages, city, area):
+        return "推荐 A 店。", [_llm_event()]
+
+    app, _calls = _make_app(monkeypatch, responder)
+    app.run()
+    app.chat_input[0].set_value("国贸 40 午饭").run()
+    assert "feedback_up" in [button.key for button in app.button]
+
+    app.button(key="feedback_up").click().run()
+    assert not app.exception
+    app.text_input(key="feedback_note").set_value("推荐很准").run()
+    app.button(key="feedback_submit").click().run()
+
+    assert not app.exception
+    assert feedback_file.exists()
+    line = feedback_file.read_text(encoding="utf-8").strip()
+    record = json.loads(line)
+    assert record["verdict"] == "up"
+    assert record["note"] == "推荐很准"
+    assert record["city"] == "北京"
+    assert record["prompt"] == "国贸 40 午饭"
+    assert record["answer"] == "推荐 A 店。"
+    assert any("已收到反馈" in item.value for item in app.caption)
