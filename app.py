@@ -9,6 +9,55 @@ from agent import AgentError, call_mimo, run_agent, summarize_trace
 
 logger = logging.getLogger(__name__)
 
+SAMPLE_PROMPTS = [
+    ("国贸 50 元 · 不吃辣", "国贸附近 50 块以内，不吃辣，想吃饭"),
+    ("30 元面馆 · 不要香菜", "附近 30 元左右的面馆，不要香菜"),
+    ("外卖 40 元 · 清淡", "帮我推荐外卖，预算 40，清淡一点"),
+]
+
+
+def _search_queries(trace: list[dict]) -> list[str]:
+    """从 trace 里取出成功的搜索词，按出现顺序去重。"""
+    queries: list[str] = []
+    for item in trace or []:
+        if not isinstance(item, dict) or item.get("type") != "tool" or not item.get("ok"):
+            continue
+        query = str(item.get("query") or "").strip()
+        if query and query not in queries:
+            queries.append(query)
+    return queries
+
+
+def _render_trace(trace: list[dict]) -> None:
+    """渲染“查看运行轨迹”折叠区，可导出 JSON。"""
+    summary = summarize_trace(trace)
+    with st.expander(
+        f"查看运行轨迹（{summary['llm_calls']} 次模型 · "
+        f"{summary['searches']} 次搜索 · {summary['duration_ms']} ms）"
+    ):
+        for index, item in enumerate(trace, start=1):
+            if item["type"] == "llm":
+                reason = item.get("finish_reason") or "-"
+                tokens = (item.get("usage") or {}).get("total_tokens", 0)
+                status = "成功" if item["ok"] else f"失败（{item['error']}）"
+                st.markdown(
+                    f"**{index}. 调模型** · {item['duration_ms']} ms · "
+                    f"finish_reason=`{reason}` · tokens={tokens} · {status}"
+                )
+            else:
+                title = f"**{index}. 工具 `{item['name']}`** · {item['duration_ms']} ms"
+                if item["ok"]:
+                    st.markdown(f"{title} · 搜索词：`{item.get('query', '')}`")
+                    st.text(item["result"][:800])
+                else:
+                    st.markdown(f"{title} · 未执行（`{item['error']}`）")
+        st.download_button(
+            "导出轨迹 JSON",
+            data=json.dumps(trace, ensure_ascii=False, indent=2),
+            file_name="trace.json",
+            mime="application/json",
+        )
+
 
 st.set_page_config(
     page_title="午餐推荐助手",
@@ -22,6 +71,12 @@ if "city" not in st.session_state:
     st.session_state.city = "北京"
 if "area" not in st.session_state:
     st.session_state.area = ""
+if "pending_prompt" not in st.session_state:
+    st.session_state.pending_prompt = ""
+if "pending_retry" not in st.session_state:
+    st.session_state.pending_retry = False
+if "last_failure" not in st.session_state:
+    st.session_state.last_failure = None
 
 with st.sidebar:
     st.header("📍 你在哪？")
@@ -30,8 +85,11 @@ with st.sidebar:
     st.caption("第一版手动填写；以后再加“使用我的位置”。")
     st.caption("切换城市后，建议清空对话，避免旧位置干扰。")
 
-    if st.button("清空对话", use_container_width=True):
+    if st.button("清空对话", key="clear_chat", use_container_width=True):
         st.session_state.messages = []
+        st.session_state.pending_prompt = ""
+        st.session_state.pending_retry = False
+        st.session_state.last_failure = None
         st.rerun()
 
     with st.expander("调试工具"):
@@ -71,66 +129,106 @@ location = " ".join(
 st.title("🍜 午餐推荐助手")
 st.caption(f"当前位置：{location or '未填写'}｜推荐结果请以店铺实际信息为准")
 
+prompt = st.chat_input("例如：50 块以内，不吃辣，想吃饭")
+retry_mode = False
+if not prompt and st.session_state.pending_prompt:
+    prompt = st.session_state.pending_prompt
+    st.session_state.pending_prompt = ""
+if not prompt and st.session_state.pending_retry:
+    st.session_state.pending_retry = False
+    last_user = next(
+        (
+            item
+            for item in reversed(st.session_state.messages)
+            if item.get("role") == "user"
+        ),
+        None,
+    )
+    if last_user:
+        prompt = str(last_user.get("content") or "")
+        retry_mode = True
+
+# 重试时用户消息已经在历史里，不重复追加也不重复显示
+if prompt and not retry_mode:
+    st.session_state.messages.append({"role": "user", "content": prompt})
+
 for message in st.session_state.messages:
     if message["role"] in ("user", "assistant"):
         with st.chat_message(message["role"]):
             st.markdown(message["content"])
 
-prompt = st.chat_input("例如：50 块以内，不吃辣，想吃饭")
+if not st.session_state.messages:
+    st.info(
+        "先在左侧填好「城市」和「商圈 / 地标」，再在底部输入预算、口味和忌口。"
+        "也可以点一个示例直接开始："
+    )
+    sample_cols = st.columns(len(SAMPLE_PROMPTS))
+    for index, (label, text) in enumerate(SAMPLE_PROMPTS):
+        with sample_cols[index]:
+            if st.button(label, key=f"sample_{index}", use_container_width=True):
+                st.session_state.pending_prompt = text
+                st.rerun()
+            st.caption(text)
+
 if prompt:
-    st.session_state.messages.append({"role": "user", "content": prompt})
-    with st.chat_message("user"):
-        st.markdown(prompt)
+    # 新一轮或重试开始前，先清掉上一轮的失败提示
+    st.session_state.last_failure = None
+    answer = ""
+    trace = []
+    failed = False
+    failure_kind = "error"
+    failure_message = ""
+    try:
+        with st.spinner("正在搜索并整理，通常需要 10–30 秒..."):
+            answer, trace = run_agent(
+                st.session_state.messages,
+                city=st.session_state.city,
+                area=st.session_state.area,
+            )
+        if not answer:
+            failed = True
+            failure_kind = "warning"
+            failure_message = "这次没有拿到回答，请再试一次。"
+    except AgentError as exc:
+        failed = True
+        trace = exc.trace
+        failure_message = exc.user_message
+    except Exception:
+        failed = True
+        # 原始异常只写进服务端日志（运行 streamlit 的终端），不给用户看上游原文
+        logger.exception("运行 Agent 时出现未预期的错误")
+        failure_message = "调用失败：服务暂时不可用，请稍后再试。"
 
-    with st.chat_message("assistant"):
-        answer = ""
-        trace = []
-        try:
-            with st.spinner("正在搜索并整理..."):
-                answer, trace = run_agent(
-                    st.session_state.messages,
-                    city=st.session_state.city,
-                    area=st.session_state.area,
-                )
-            if not answer:
-                answer = "这次没有拿到回答，请再试一次。"
+    if failed:
+        st.session_state.last_failure = {
+            "kind": failure_kind,
+            "message": failure_message,
+            "trace": trace,
+        }
+    else:
+        with st.chat_message("assistant"):
             st.markdown(answer)
-        except AgentError as exc:
-            trace = exc.trace
-            st.error(exc.user_message)
-        except Exception:
-            # 原始异常只写进服务端日志（运行 streamlit 的终端），不给用户看上游原文
-            logger.exception("运行 Agent 时出现未预期的错误")
-            st.error("调用失败：服务暂时不可用，请稍后再试。")
-
-        if trace:
-            summary = summarize_trace(trace)
-            with st.expander(
-                f"查看运行轨迹（{summary['llm_calls']} 次模型 · "
-                f"{summary['searches']} 次搜索 · {summary['duration_ms']} ms）"
-            ):
-                for index, item in enumerate(trace, start=1):
-                    if item["type"] == "llm":
-                        reason = item.get("finish_reason") or "-"
-                        tokens = (item.get("usage") or {}).get("total_tokens", 0)
-                        status = "成功" if item["ok"] else f"失败（{item['error']}）"
-                        st.markdown(
-                            f"**{index}. 调模型** · {item['duration_ms']} ms · "
-                            f"finish_reason=`{reason}` · tokens={tokens} · {status}"
-                        )
-                    else:
-                        title = f"**{index}. 工具 `{item['name']}`** · {item['duration_ms']} ms"
-                        if item["ok"]:
-                            st.markdown(f"{title} · 搜索词：`{item.get('query', '')}`")
-                            st.text(item["result"][:800])
-                        else:
-                            st.markdown(f"{title} · 未执行（`{item['error']}`）")
-                st.download_button(
-                    "导出轨迹 JSON",
-                    data=json.dumps(trace, ensure_ascii=False, indent=2),
-                    file_name="trace.json",
-                    mime="application/json",
-                )
-
-    if answer:
+            if trace:
+                queries = _search_queries(trace)
+                if queries:
+                    st.caption("🔎 本次搜索：" + " ｜ ".join(f"`{query}`" for query in queries))
+                else:
+                    st.caption("🔎 本次回答没有调用搜索（基于已有对话）。")
+                _render_trace(trace)
         st.session_state.messages.append({"role": "assistant", "content": answer})
+
+# 失败提示保存在 session_state 里：rerun 后“重试这条”按钮仍在，
+# 否则按钮只在失败那一次渲染，点击状态会丢失。
+failure = st.session_state.last_failure
+if failure:
+    if failure.get("kind") == "warning":
+        st.warning(str(failure.get("message") or "这次没有拿到回答，请再试一次。"))
+    else:
+        st.error(str(failure.get("message") or "调用失败：服务暂时不可用，请稍后再试。"))
+    if st.button("重试这条", key="retry_turn"):
+        st.session_state.pending_retry = True
+        st.session_state.last_failure = None
+        st.rerun()
+    failure_trace = failure.get("trace") or []
+    if failure_trace:
+        _render_trace(failure_trace)
