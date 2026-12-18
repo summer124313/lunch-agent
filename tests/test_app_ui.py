@@ -224,3 +224,122 @@ def test_clear_chat_resets_messages_and_shows_welcome(monkeypatch):
     assert not app.exception
     assert app.session_state["messages"] == []
     assert any("示例直接开始" in item.value for item in app.info)
+
+
+def test_long_prompt_is_rejected_without_calling_agent(monkeypatch):
+    app, calls = _make_app(monkeypatch, lambda m, c, a: ("不应调用", []))
+    app.run()
+    app.chat_input[0].set_value("饭" * 201).run()
+
+    assert not app.exception
+    assert calls == []
+    assert app.session_state["messages"] == []
+    assert any("最多 200 字" in item.value for item in app.warning)
+
+
+def test_blank_prompt_shows_hint_without_calling_agent(monkeypatch):
+    app, calls = _make_app(monkeypatch, lambda m, c, a: ("不应调用", []))
+    app.run()
+    app.chat_input[0].set_value("   ").run()
+
+    assert not app.exception
+    assert calls == []
+    assert app.session_state["messages"] == []
+    assert any("请输入具体需求" in item.value for item in app.warning)
+
+
+def test_preference_button_builds_prompt_from_budget_and_taboo(monkeypatch):
+    def responder(messages, city, area):
+        return "推荐 A 店。", [_llm_event()]
+
+    app, calls = _make_app(monkeypatch, responder)
+    app.run()
+    app.number_input(key="pref_budget").set_value(50).run()
+    app.text_input(key="pref_taboo").set_value("不吃辣").run()
+    app.button(key="pref_recommend").click().run()
+
+    assert not app.exception
+    assert len(calls) == 1
+    expected = "帮我推荐午饭：预算 50 元以内，不吃辣。"
+    assert calls[0]["messages"] == [{"role": "user", "content": expected}]
+    assert app.session_state["messages"] == [
+        {"role": "user", "content": expected},
+        {"role": "assistant", "content": "推荐 A 店。"},
+    ]
+
+
+def test_preference_button_with_only_taboo(monkeypatch):
+    app, calls = _make_app(monkeypatch, lambda m, c, a: ("推荐 A 店。", [_llm_event()]))
+    app.run()
+    app.text_input(key="pref_taboo").set_value("不要香菜").run()
+    app.button(key="pref_recommend").click().run()
+
+    assert not app.exception
+    assert len(calls) == 1
+    assert calls[0]["messages"] == [
+        {"role": "user", "content": "帮我推荐午饭：不要香菜。"}
+    ]
+
+
+def test_preference_button_with_only_budget(monkeypatch):
+    app, calls = _make_app(monkeypatch, lambda m, c, a: ("推荐 A 店。", [_llm_event()]))
+    app.run()
+    app.number_input(key="pref_budget").set_value(40).run()
+    app.button(key="pref_recommend").click().run()
+
+    assert not app.exception
+    assert len(calls) == 1
+    assert calls[0]["messages"] == [
+        {"role": "user", "content": "帮我推荐午饭：预算 40 元以内。"}
+    ]
+
+
+def test_regenerate_replaces_last_answer(monkeypatch):
+    counter = {"n": 0}
+
+    def responder(messages, city, area):
+        counter["n"] += 1
+        return f"第 {counter['n']} 次回答。", [_llm_event()]
+
+    app, calls = _make_app(monkeypatch, responder)
+    app.run()
+    app.chat_input[0].set_value("国贸 40 午饭").run()
+    assert app.session_state["messages"] == [
+        {"role": "user", "content": "国贸 40 午饭"},
+        {"role": "assistant", "content": "第 1 次回答。"},
+    ]
+    assert "regenerate_turn" in [button.key for button in app.button]
+
+    app.button(key="regenerate_turn").click().run()
+
+    assert not app.exception
+    assert len(calls) == 2
+    # 重新生成时传的是原始 user，旧 assistant 已被移除
+    assert calls[1]["messages"] == [{"role": "user", "content": "国贸 40 午饭"}]
+    assert app.session_state["messages"] == [
+        {"role": "user", "content": "国贸 40 午饭"},
+        {"role": "assistant", "content": "第 2 次回答。"},
+    ]
+    assert not any("第 1 次回答" in item.value for item in app.markdown)
+    assert any("第 2 次回答" in item.value for item in app.markdown)
+
+
+def test_regenerate_failure_removes_old_answer_and_offers_retry(monkeypatch):
+    state = {"fail": False}
+
+    def responder(messages, city, area):
+        if state["fail"]:
+            raise agent.AgentError("搜索服务不可用：余额不足。", trace=[])
+        return "第一次回答。", [_llm_event()]
+
+    app, calls = _make_app(monkeypatch, responder)
+    app.run()
+    app.chat_input[0].set_value("国贸 40 午饭").run()
+
+    state["fail"] = True
+    app.button(key="regenerate_turn").click().run()
+
+    assert not app.exception
+    assert any("搜索服务不可用" in item.value for item in app.error)
+    assert app.session_state["messages"] == [{"role": "user", "content": "国贸 40 午饭"}]
+    assert "retry_turn" in [button.key for button in app.button]

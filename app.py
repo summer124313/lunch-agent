@@ -9,6 +9,7 @@ from agent import AgentError, call_mimo, run_agent, summarize_trace
 
 logger = logging.getLogger(__name__)
 
+MAX_PROMPT_CHARS = 200  # 单次问题最长字数，太长容易让模型抓不住重点
 SAMPLE_PROMPTS = [
     ("国贸 50 元 · 不吃辣", "国贸附近 50 块以内，不吃辣，想吃饭"),
     ("30 元面馆 · 不要香菜", "附近 30 元左右的面馆，不要香菜"),
@@ -26,6 +27,23 @@ def _search_queries(trace: list[dict]) -> list[str]:
         if query and query not in queries:
             queries.append(query)
     return queries
+
+
+def _preference_prompt(budget: int, taboo: str) -> str:
+    """把侧边栏里的预算/忌口拼成一句可以直接问的问题；都没填返回空字符串。"""
+    parts: list[str] = []
+    try:
+        budget_value = int(budget or 0)
+    except (TypeError, ValueError):
+        budget_value = 0
+    if budget_value > 0:
+        parts.append(f"预算 {budget_value} 元以内")
+    taboo_text = str(taboo or "").strip()
+    if taboo_text:
+        parts.append(taboo_text)
+    if not parts:
+        return ""
+    return "帮我推荐午饭：" + "，".join(parts) + "。"
 
 
 def _render_trace(trace: list[dict]) -> None:
@@ -75,6 +93,8 @@ if "pending_prompt" not in st.session_state:
     st.session_state.pending_prompt = ""
 if "pending_retry" not in st.session_state:
     st.session_state.pending_retry = False
+if "pending_regenerate" not in st.session_state:
+    st.session_state.pending_regenerate = False
 if "last_failure" not in st.session_state:
     st.session_state.last_failure = None
 
@@ -85,10 +105,43 @@ with st.sidebar:
     st.caption("第一版手动填写；以后再加“使用我的位置”。")
     st.caption("切换城市后，建议清空对话，避免旧位置干扰。")
 
+    st.divider()
+    st.header("🍽 我的偏好（可选）")
+    st.number_input(
+        "预算（元以内，0 表示不限）",
+        min_value=0,
+        max_value=500,
+        step=5,
+        key="pref_budget",
+    )
+    st.text_input(
+        "忌口 / 口味",
+        key="pref_taboo",
+        placeholder="例如：不吃辣、不要香菜",
+    )
+    pref_prompt = _preference_prompt(
+        st.session_state.get("pref_budget", 0),
+        st.session_state.get("pref_taboo", ""),
+    )
+    if st.button(
+        "按偏好推荐",
+        key="pref_recommend",
+        use_container_width=True,
+        disabled=not pref_prompt,
+    ):
+        st.session_state.pending_prompt = pref_prompt
+        st.rerun()
+    if pref_prompt:
+        st.caption(f"将发送：{pref_prompt}")
+    else:
+        st.caption("先填预算或忌口，就能一键带着偏好提问。")
+
+    st.divider()
     if st.button("清空对话", key="clear_chat", use_container_width=True):
         st.session_state.messages = []
         st.session_state.pending_prompt = ""
         st.session_state.pending_retry = False
+        st.session_state.pending_regenerate = False
         st.session_state.last_failure = None
         st.rerun()
 
@@ -129,33 +182,63 @@ location = " ".join(
 st.title("🍜 午餐推荐助手")
 st.caption(f"当前位置：{location or '未填写'}｜推荐结果请以店铺实际信息为准")
 
+# 本轮输入可能来自：底部输入框 / 示例或偏好按钮 / 重新生成 / 失败重试
 prompt = st.chat_input("例如：50 块以内，不吃辣，想吃饭")
 retry_mode = False
-if not prompt and st.session_state.pending_prompt:
-    prompt = st.session_state.pending_prompt
-    st.session_state.pending_prompt = ""
-if not prompt and st.session_state.pending_retry:
-    st.session_state.pending_retry = False
-    last_user = next(
-        (
-            item
-            for item in reversed(st.session_state.messages)
-            if item.get("role") == "user"
-        ),
-        None,
-    )
-    if last_user:
-        prompt = str(last_user.get("content") or "")
-        retry_mode = True
+if not prompt:
+    if st.session_state.pending_prompt:
+        prompt = st.session_state.pending_prompt
+        st.session_state.pending_prompt = ""
+    elif st.session_state.pending_regenerate:
+        st.session_state.pending_regenerate = False
+        messages = st.session_state.messages
+        if (
+            len(messages) >= 2
+            and messages[-1].get("role") == "assistant"
+            and messages[-2].get("role") == "user"
+        ):
+            prompt = str(messages[-2].get("content") or "")
+            # 去掉旧回答，按同一个问题重新跑一遍
+            st.session_state.messages = messages[:-1]
+            retry_mode = True
+    elif st.session_state.pending_retry:
+        st.session_state.pending_retry = False
+        last_user = next(
+            (
+                item
+                for item in reversed(st.session_state.messages)
+                if item.get("role") == "user"
+            ),
+            None,
+        )
+        if last_user:
+            prompt = str(last_user.get("content") or "")
+            retry_mode = True
 
-# 重试时用户消息已经在历史里，不重复追加也不重复显示
+input_error = ""
+raw_prompt = prompt
+prompt = (prompt or "").strip()
+if len(prompt) > MAX_PROMPT_CHARS:
+    input_error = (
+        f"问题有点长（{len(prompt)} 字，最多 {MAX_PROMPT_CHARS} 字），请精简一下再发。"
+    )
+    prompt = ""
+elif raw_prompt and not prompt:
+    input_error = "请输入具体需求，例如预算、口味或想吃的类型。"
+
+# 重新生成/重试时用户消息已经在历史里，不重复追加也不重复显示
 if prompt and not retry_mode:
     st.session_state.messages.append({"role": "user", "content": prompt})
 
-for message in st.session_state.messages:
+last_index = len(st.session_state.messages) - 1
+for index, message in enumerate(st.session_state.messages):
     if message["role"] in ("user", "assistant"):
         with st.chat_message(message["role"]):
             st.markdown(message["content"])
+            if message["role"] == "assistant" and index == last_index:
+                if st.button("重新生成回答", key="regenerate_turn"):
+                    st.session_state.pending_regenerate = True
+                    st.rerun()
 
 if not st.session_state.messages:
     st.info(
@@ -169,6 +252,9 @@ if not st.session_state.messages:
                 st.session_state.pending_prompt = text
                 st.rerun()
             st.caption(text)
+
+if input_error:
+    st.warning(input_error)
 
 if prompt:
     # 新一轮或重试开始前，先清掉上一轮的失败提示
@@ -215,6 +301,9 @@ if prompt:
                 else:
                     st.caption("🔎 本次回答没有调用搜索（基于已有对话）。")
                 _render_trace(trace)
+            if st.button("重新生成回答", key="regenerate_turn"):
+                st.session_state.pending_regenerate = True
+                st.rerun()
         st.session_state.messages.append({"role": "assistant", "content": answer})
 
 # 失败提示保存在 session_state 里：rerun 后“重试这条”按钮仍在，
