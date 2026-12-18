@@ -15,12 +15,27 @@ from tools import SEARCH_TOOL, SEARCH_UNAVAILABLE_PREFIX, web_search
 
 load_dotenv(Path(__file__).with_name(".env"))
 
-MIMO_API_KEY = os.getenv("MIMO_API_KEY", "").strip()
-MIMO_BASE_URL = (
-    os.getenv("MIMO_BASE_URL", "https://api.xiaomimimo.com/v1").strip()
-    or "https://api.xiaomimimo.com/v1"
-).rstrip("/")
-MIMO_MODEL = os.getenv("MIMO_MODEL", "mimo-v2.6-flash").strip() or "mimo-v2.6-flash"
+def _read_mimo_config() -> tuple[str, str, str]:
+    api_key = os.getenv("MIMO_API_KEY", "").strip()
+    base_url = (
+        os.getenv("MIMO_BASE_URL", "https://api.xiaomimimo.com/v1").strip()
+        or "https://api.xiaomimimo.com/v1"
+    ).rstrip("/")
+    model = os.getenv("MIMO_MODEL", "mimo-v2.6-flash").strip() or "mimo-v2.6-flash"
+    return api_key, base_url, model
+
+
+MIMO_API_KEY, MIMO_BASE_URL, MIMO_MODEL = _read_mimo_config()
+
+
+def refresh_config() -> None:
+    """按当前环境变量重新读取 MiMo 配置。
+
+    Streamlit 每次 rerun 只重新执行 app.py，已导入的模块不会重新加载；
+    在部署平台后台修改 Secrets 后调用它，避免继续用导入时的旧 key。
+    """
+    global MIMO_API_KEY, MIMO_BASE_URL, MIMO_MODEL
+    MIMO_API_KEY, MIMO_BASE_URL, MIMO_MODEL = _read_mimo_config()
 
 MAX_COMPLETION_TOKENS = 2048  # 1024 对“3 个候选 + 理由”偏紧，答案容易写一半被截断
 TRUNCATED_HINT = "这次回答太长被截断了，没法给出完整结果。请把问题缩小一点（比如只说预算和口味），我再帮你推荐。"

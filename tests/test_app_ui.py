@@ -8,6 +8,7 @@ import uuid
 from pathlib import Path
 
 import agent
+import tools
 from streamlit.testing.v1 import AppTest
 
 APP_PATH = Path(__file__).resolve().parent.parent / "app.py"
@@ -535,3 +536,39 @@ def test_feedback_flow_writes_jsonl(monkeypatch, tmp_path):
     assert record["prompt"] == "国贸 40 午饭"
     assert record["answer"] == "推荐 A 店。"
     assert any("已收到反馈" in item.value for item in app.caption)
+
+
+def test_app_refreshes_module_config_on_rerun(monkeypatch):
+    """云端改 Secrets 后页面只 rerun 不重启进程，agent/tools 也应拿到新 key。"""
+    app, _calls = _make_app(monkeypatch, lambda m, c, a: ("不应调用", []))
+    assert agent.MIMO_API_KEY == "test-mimo-key"
+
+    # 模拟云端：模块里还是导入时的旧值，后台改完 Secrets 后 Streamlit 触发 rerun
+    monkeypatch.setattr(agent, "MIMO_API_KEY", "")
+    monkeypatch.setattr(tools, "DEEPSEEK_API_KEY", "")
+    monkeypatch.setenv("MIMO_API_KEY", "rotated-mimo-key")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "rotated-deepseek-key")
+
+    app.run()
+
+    assert not app.exception
+    assert agent.MIMO_API_KEY == "rotated-mimo-key"
+    assert tools.DEEPSEEK_API_KEY == "rotated-deepseek-key"
+
+
+def test_refresh_config_reads_env_and_keeps_defaults(monkeypatch):
+    monkeypatch.setattr(agent, "MIMO_API_KEY", agent.MIMO_API_KEY)
+    monkeypatch.setattr(agent, "MIMO_BASE_URL", agent.MIMO_BASE_URL)
+    monkeypatch.setattr(agent, "MIMO_MODEL", agent.MIMO_MODEL)
+    monkeypatch.setattr(tools, "DEEPSEEK_API_KEY", tools.DEEPSEEK_API_KEY)
+    monkeypatch.setattr(tools, "DEEPSEEK_SEARCH_URL", tools.DEEPSEEK_SEARCH_URL)
+    monkeypatch.setenv("MIMO_BASE_URL", "https://example.test/v2/")
+    monkeypatch.setenv("MIMO_MODEL", "custom-model")
+    monkeypatch.delenv("DEEPSEEK_SEARCH_URL", raising=False)
+
+    agent.refresh_config()
+    tools.refresh_config()
+
+    assert agent.MIMO_BASE_URL == "https://example.test/v2"
+    assert agent.MIMO_MODEL == "custom-model"
+    assert tools.DEEPSEEK_SEARCH_URL == "https://api.deepseek.com/v1/tools/search"

@@ -9,11 +9,22 @@ from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).with_name(".env"))
 
-DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "").strip()
-DEEPSEEK_SEARCH_URL = (
-    os.getenv("DEEPSEEK_SEARCH_URL", "https://api.deepseek.com/v1/tools/search").strip()
-    or "https://api.deepseek.com/v1/tools/search"
-)
+def _read_search_config() -> tuple[str, str]:
+    api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
+    url = (
+        os.getenv("DEEPSEEK_SEARCH_URL", "https://api.deepseek.com/v1/tools/search").strip()
+        or "https://api.deepseek.com/v1/tools/search"
+    )
+    return api_key, url
+
+
+DEEPSEEK_API_KEY, DEEPSEEK_SEARCH_URL = _read_search_config()
+
+
+def refresh_config() -> None:
+    """按当前环境变量重新读取搜索配置（理由同 agent.refresh_config）。"""
+    global DEEPSEEK_API_KEY, DEEPSEEK_SEARCH_URL
+    DEEPSEEK_API_KEY, DEEPSEEK_SEARCH_URL = _read_search_config()
 
 SEARCH_FAILURE_PREFIX = "搜索失败："          # 临时失败：可以换词再试
 SEARCH_UNAVAILABLE_PREFIX = "搜索服务不可用："  # 致命失败（key 错/欠费/无权限）：Agent 应立刻收尾

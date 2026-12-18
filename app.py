@@ -31,7 +31,20 @@ try:
 except Exception:
     pass
 
-from agent import AgentError, call_mimo, run_agent, summarize_trace
+from agent import (
+    AgentError,
+    call_mimo,
+    refresh_config as refresh_agent_config,
+    run_agent,
+    summarize_trace,
+)
+from tools import refresh_config as refresh_search_config
+
+# 每次 rerun 都按最新环境变量刷新模块里的配置：Streamlit 在后台改完 Secrets
+# 后页面会重跑，但已导入的 agent/tools 不会重新加载；不刷新就会一直用旧 key，
+# 表现为提问瞬间失败（0 ms），需要手动 Reboot 应用才恢复。
+refresh_agent_config()
+refresh_search_config()
 
 logger = logging.getLogger(__name__)
 
