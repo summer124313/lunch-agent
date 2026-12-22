@@ -7,10 +7,12 @@ import time
 import uuid
 from datetime import date
 from pathlib import Path
+from typing import Any
 
 import requests
 from dotenv import load_dotenv
 
+from mcp_client import MCP_FAILURE_PREFIX, MCP_UNAVAILABLE_PREFIX
 from tools import SEARCH_TOOL, SEARCH_UNAVAILABLE_PREFIX, web_search
 
 load_dotenv(Path(__file__).with_name(".env"))
@@ -80,6 +82,13 @@ BACKOFF_SECONDS = 1.0        # 退避基数：第 1 次等 1 秒，第 2 次等 
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 MAX_SEARCHES = 4             # 整次对话最多成功的搜索次数（与评测效率预算对齐）
 MAX_SEARCHES_PER_STEP = 2    # 每一轮模型决策最多真正执行的搜索次数
+MAX_MCP_CALLS = 5            # 整次对话最多执行的地图工具调用次数（geo 1 + around 1 + detail 2–3）
+MAX_MCP_CALLS_PER_STEP = 2   # 每一轮模型决策最多真正执行的地图工具调用次数
+MCP_TOOL_PREFIX = "amap__"
+# 只有检索类地图工具算“查证证据”；maps_geo 只转坐标，不能证明任何店铺信息
+MCP_EVIDENCE_TOOLS = frozenset(
+    {"maps_text_search", "maps_around_search", "maps_search_detail"}
+)
 SEARCH_FAILURE_PREFIX = "搜索失败："  # 与 tools.web_search 的失败文案和评测口径一致
 SYSTEM_PROMPT = """你是一个午餐推荐助手，任务是帮用户快速决定今天中午吃什么。
 
@@ -241,6 +250,39 @@ def _tool_event(
     if error:
         event["error"] = error
     return event
+
+
+def _mcp_query_summary(name: str, args: dict) -> str:
+    """把一次地图工具调用压成人话摘要写进 trace.query（如 geo 北京 国贸 / detail B0I1443ZKE）。"""
+    tool = name.split("__", 1)[-1]
+    if tool.startswith("maps_"):
+        tool = tool[len("maps_"):]
+    label = {
+        "text_search": "text",
+        "around_search": "around",
+        "search_detail": "detail",
+    }.get(tool, tool)
+
+    def value(key: str) -> str:
+        raw = args.get(key)
+        return " ".join(str(raw).split()) if raw is not None else ""
+
+    if tool == "geo":
+        address, city = value("address"), value("city")
+        # 地址里已经带城市（如“北京国贸”）就不重复写
+        parts = [city, address] if city and city not in address else [address]
+    elif tool == "around_search":
+        radius = value("radius")
+        parts = [value("location"), value("keywords"), f"{radius}m" if radius else ""]
+    elif tool == "search_detail":
+        parts = [value("id")]
+    elif tool == "text_search":
+        parts = [value("keywords"), value("city")]
+    else:
+        parts = [value("keywords"), value("location"), value("id")]
+    detail = " ".join(part for part in parts if part)
+    return f"{label} {detail}".strip()[:100]
+
 
 def _clean_assistant_message(message: dict) -> dict:
     """只保留标准字段回填进历史，避免把 reasoning_content 等非标准字段带回给模型接口。"""
@@ -534,6 +576,9 @@ def run_agent(
     max_searches: int = MAX_SEARCHES,
     max_searches_per_step: int = MAX_SEARCHES_PER_STEP,
     max_history_messages: int = MAX_HISTORY_MESSAGES,
+    toolbox: Any | None = None,
+    max_mcp_calls: int = MAX_MCP_CALLS,
+    max_mcp_calls_per_step: int = MAX_MCP_CALLS_PER_STEP,
 ) -> tuple[str, list[dict]]:
     """跑完整个 Agent 循环，返回（最终回答, trace）。
 
@@ -549,6 +594,12 @@ def run_agent(
     而是走“强制收尾”：明确要求它基于已有信息直接给出最终建议。
     “搜索失败：...”不算成功搜索，不占预算；如果搜索返回“搜索服务不可用：...”
     （key 错/欠费/无权限），不再继续循环，直接抛 SearchUnavailableError 体面失败。
+
+    传入 toolbox（MCPToolbox 或其测试替身）时，模型还会拿到 toolbox.schemas() 提供的
+    地图工具（amap__ 前缀）：每轮最多真正执行 max_mcp_calls_per_step 个、整次对话最多
+    max_mcp_calls 个（有结果的失败也占预算）；返回“地图服务不可用：...”时立刻熔断，
+    后续不再提供地图工具，只用 web_search 继续。toolbox 默认 None：工具仍是
+    [SEARCH_TOOL] 或 None，行为与未接入 MCP 前完全一致。
 
     首次推荐还有“必搜兜底”：一次成功搜索都没有，模型却直接给出具体店铺推荐时，
     先提醒它调用搜索重来一次；提醒后仍不搜，就返回诚实兜底，不展示编造的推荐。
@@ -566,9 +617,19 @@ def run_agent(
         {"role": "system", "content": build_system_prompt(city, area)},
         *history,
     ]
+    # 地图工具清单只取一次（不要每一步都 list_tools）；不可用时就退化为纯 web_search
+    mcp_schemas: list[dict] = []
+    if toolbox is not None:
+        try:
+            mcp_schemas = list(toolbox.schemas() or [])
+        except Exception:
+            mcp_schemas = []
     trace: list[dict] = []
     seen_queries: set[str] = set()
     searches_done = 0
+    mcp_calls_done = 0
+    mcp_blocked = False
+    map_evidence = 0   # 检索类地图工具成功返回的次数，CP3 起参与“是否已查证”判断
     steps_used = 0
     search_nudged = False
     hours_nudged = False
@@ -585,7 +646,12 @@ def run_agent(
     for step in range(1, max_steps + 1):
         steps_used = step
         started = _clock()
-        tools = [SEARCH_TOOL] if searches_done < max_searches else None
+        available_tools: list[dict] = []
+        if searches_done < max_searches:
+            available_tools.append(SEARCH_TOOL)
+        if mcp_schemas and not mcp_blocked and mcp_calls_done < max_mcp_calls:
+            available_tools.extend(mcp_schemas)
+        tools = available_tools or None
         try:
             message, meta = call_mimo(messages, tools=tools)
         except TruncatedResponse:
@@ -662,6 +728,7 @@ def run_agent(
         messages.append(clean_message)
 
         executed_this_step = 0
+        mcp_this_step = 0
         for call in clean_message.get("tool_calls") or []:
             call_id = call.get("id") or f"call_{uuid.uuid4().hex[:8]}"
             call["id"] = call_id  # 保证 tool 消息能对上
@@ -684,6 +751,73 @@ def run_agent(
                 trace.append(
                     _tool_event(step, name, started, result=result, error="invalid_arguments")
                 )
+            elif name.startswith(MCP_TOOL_PREFIX) and toolbox is not None and mcp_schemas:
+                query = _mcp_query_summary(name, args)
+                if mcp_blocked:
+                    result = (
+                        "地图服务刚才已经不可用，不要再调用地图工具了。"
+                        "请改用 web_search，或如实告诉用户暂时查不到。"
+                    )
+                    trace.append(
+                        _tool_event(
+                            step, name, started,
+                            query=query, result=result, error="mcp_unavailable",
+                        )
+                    )
+                elif mcp_this_step >= max_mcp_calls_per_step:
+                    result = (
+                        f"这一轮的地图工具调用次数已达上限（最多 {max_mcp_calls_per_step} 个），"
+                        "这次没有执行。请先看已有结果，信息够用就直接回答。"
+                    )
+                    trace.append(
+                        _tool_event(
+                            step, name, started,
+                            query=query, result=result, error="mcp_step_limit",
+                        )
+                    )
+                elif mcp_calls_done >= max_mcp_calls:
+                    result = (
+                        f"整次对话的地图工具调用次数已达上限（最多 {max_mcp_calls} 次），"
+                        "这次没有执行。请直接基于已有结果回答，信息不足就如实说明。"
+                    )
+                    trace.append(
+                        _tool_event(
+                            step, name, started,
+                            query=query, result=result, error="mcp_total_limit",
+                        )
+                    )
+                else:
+                    mcp_this_step += 1
+                    try:
+                        result = toolbox.call(name, args)
+                    except Exception:
+                        # 适配器约定不抛异常；这里再兜一层，避免第三方实现把整轮问答打崩
+                        result = f"{MCP_UNAVAILABLE_PREFIX}连接或鉴权失败。"
+                    if result.startswith(MCP_UNAVAILABLE_PREFIX):
+                        # 协议/连接/鉴权错误：熔断，后续不再提供地图工具，只用 web_search 继续
+                        mcp_blocked = True
+                        trace.append(
+                            _tool_event(
+                                step, name, started,
+                                query=query, result=result, error="mcp_unavailable",
+                            )
+                        )
+                    elif result.startswith(MCP_FAILURE_PREFIX):
+                        # is_error（如参数不合法）：占预算但不算查证，模型可以改参数重试
+                        mcp_calls_done += 1
+                        trace.append(
+                            _tool_event(
+                                step, name, started,
+                                query=query, result=result, error="mcp_is_error",
+                            )
+                        )
+                    else:
+                        mcp_calls_done += 1
+                        if name[len(MCP_TOOL_PREFIX):] in MCP_EVIDENCE_TOOLS:
+                            map_evidence += 1
+                        trace.append(
+                            _tool_event(step, name, started, query=query, result=result)
+                        )
             elif name != "web_search":
                 result = f"未知工具：{name}。你只能使用 web_search。"
                 trace.append(
@@ -763,8 +897,10 @@ def run_agent(
                 }
             )
 
-        # 成功搜索预算用尽：本轮 tool 消息都回填完后，直接进入强制收尾
-        if searches_done >= max_searches:
+        # web 与地图预算都用尽才提前收尾；只耗尽一边时，另一半工具还能继续用
+        web_exhausted = searches_done >= max_searches
+        mcp_exhausted = (not mcp_schemas) or mcp_blocked or mcp_calls_done >= max_mcp_calls
+        if web_exhausted and mcp_exhausted:
             break
 
     # 超过最大轮数或搜索预算用尽，强制收尾，避免无限搜索
