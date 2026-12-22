@@ -62,6 +62,7 @@ def test_trace_records_each_step(monkeypatch):
         "duration_ms": 3000,
         "llm_calls": 2,
         "searches": 1,
+        "mcp_calls": 0,
         "errors": 0,
         "prompt_tokens": 280,
         "completion_tokens": 50,
@@ -160,7 +161,7 @@ def test_trace_records_truncated_llm_call(monkeypatch):
 
 def test_summarize_trace_handles_empty_and_missing_usage():
     assert agent.summarize_trace([]) == {
-        "duration_ms": 0, "llm_calls": 0, "searches": 0, "errors": 0,
+        "duration_ms": 0, "llm_calls": 0, "searches": 0, "mcp_calls": 0, "errors": 0,
         "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
     }
     trace = [{

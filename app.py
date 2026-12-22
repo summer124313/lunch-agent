@@ -39,6 +39,7 @@ from agent import (
     summarize_trace,
 )
 from tools import refresh_config as refresh_search_config
+from mcp_client import MCPToolbox
 
 # 每次 rerun 都按最新环境变量刷新模块里的配置：Streamlit 在后台改完 Secrets
 # 后页面会重跑，但已导入的 agent/tools 不会重新加载；不刷新就会一直用旧 key，
@@ -142,7 +143,7 @@ _FIELD_PATTERN = re.compile(
 
 
 def _search_queries(trace: list[dict]) -> list[str]:
-    """从 trace 里取出成功的搜索词，按出现顺序去重。"""
+    """从 trace 里取出成功的查询摘要（web_search 搜索词或地图工具摘要），按出现顺序去重。"""
     queries: list[str] = []
     for item in trace or []:
         if not isinstance(item, dict) or item.get("type") != "tool" or not item.get("ok"):
@@ -151,6 +152,18 @@ def _search_queries(trace: list[dict]) -> list[str]:
         if query and query not in queries:
             queries.append(query)
     return queries
+
+
+def _build_toolbox():
+    """每轮问答现建地图工具箱（构造时不发网络请求）。
+
+    构造失败（配置缺失等）就返回 None，本轮退化为纯 web_search，页面不受影响。
+    """
+    try:
+        return MCPToolbox()
+    except Exception:
+        logger.exception("创建地图工具箱失败，本轮只用 web_search")
+        return None
 
 
 def _debug_enabled() -> bool:
@@ -351,12 +364,28 @@ def _render_answer(answer: str) -> None:
         )
 
 
+# 这些错误码表示“工具没被执行”（参数错、预算拦截、未知工具等），界面显示「未执行」；
+# 其余的失败（mcp_is_error / mcp_unavailable / search_unavailable）是“执行了但失败”，
+# 要连同返回文本一起显示，方便排查是参数问题还是服务问题。
+_BLOCKED_TOOL_ERRORS = {
+    "invalid_arguments",
+    "unknown_tool",
+    "empty_query",
+    "duplicate_query",
+    "step_search_limit",
+    "total_search_limit",
+    "mcp_step_limit",
+    "mcp_total_limit",
+}
+
+
 def _render_trace(trace: list[dict]) -> None:
     """渲染“查看运行轨迹”折叠区，可导出 JSON。"""
     summary = summarize_trace(trace)
     with st.expander(
         f"查看运行轨迹（{summary['llm_calls']} 次模型 · "
-        f"{summary['searches']} 次搜索 · {summary['duration_ms']} ms）"
+        f"{summary['searches']} 次搜索 · {summary['mcp_calls']} 次地图 · "
+        f"{summary['duration_ms']} ms）"
     ):
         for index, item in enumerate(trace, start=1):
             if item["type"] == "llm":
@@ -369,11 +398,16 @@ def _render_trace(trace: list[dict]) -> None:
                 )
             else:
                 title = f"**{index}. 工具 `{item['name']}`** · {item['duration_ms']} ms"
+                query = str(item.get("query") or "").strip()
+                query_part = f" · 查询：`{query}`" if query else ""
                 if item["ok"]:
-                    st.markdown(f"{title} · 搜索词：`{item.get('query', '')}`")
-                    st.text(item["result"][:800])
-                else:
+                    st.markdown(f"{title}{query_part}")
+                    st.text(str(item.get("result") or "")[:800])
+                elif item.get("error") in _BLOCKED_TOOL_ERRORS:
                     st.markdown(f"{title} · 未执行（`{item['error']}`）")
+                else:
+                    st.markdown(f"{title} · 执行失败（`{item['error']}`）{query_part}")
+                    st.text(str(item.get("result") or "")[:800])
         st.download_button(
             "导出轨迹 JSON",
             data=json.dumps(trace, ensure_ascii=False, indent=2),
@@ -826,6 +860,7 @@ if prompt:
                 st.session_state.messages,
                 city=st.session_state.city,
                 area=st.session_state.area,
+                toolbox=_build_toolbox(),
             )
         if not answer:
             failed = True
@@ -857,9 +892,9 @@ if prompt:
             if trace:
                 queries = _search_queries(trace)
                 if queries:
-                    st.caption("🔎 本次搜索：" + " ｜ ".join(f"`{query}`" for query in queries))
+                    st.caption("🔎 本次查询：" + " ｜ ".join(f"`{query}`" for query in queries))
                 else:
-                    st.caption("🔎 本次回答没有调用搜索（基于已有对话）。")
+                    st.caption("🔎 本次回答没有调用搜索或地图工具（基于已有对话）。")
                 _render_trace(trace)
             _render_answer_actions(assistant_index)
 

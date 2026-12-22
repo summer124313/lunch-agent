@@ -143,8 +143,8 @@ def test_sample_click_sends_prompt_and_shows_deduped_search_caption(monkeypatch)
         {"role": "assistant", "content": "推荐老张面馆。"},
     ]
     assert any("推荐老张面馆。" in item.value for item in app.markdown)
-    search_captions = [item.value for item in app.caption if "本次搜索" in item.value]
-    assert search_captions == ["🔎 本次搜索：`国贸 午饭` ｜ `国贸 不辣 50`"]
+    search_captions = [item.value for item in app.caption if "本次查询" in item.value]
+    assert search_captions == ["🔎 本次查询：`国贸 午饭` ｜ `国贸 不辣 50`"]
     # 对话开始后，欢迎引导和示例按钮不再显示
     assert not any("示例直接开始" in item.value for item in app.markdown)
 
@@ -231,7 +231,7 @@ def test_no_search_trace_shows_no_search_caption(monkeypatch):
 
     assert not app.exception
     captions = [item.value for item in app.caption if "没有调用搜索" in item.value]
-    assert captions == ["🔎 本次回答没有调用搜索（基于已有对话）。"]
+    assert captions == ["🔎 本次回答没有调用搜索或地图工具（基于已有对话）。"]
 
 
 def test_failure_survives_rerun_and_clears_after_new_prompt(monkeypatch):

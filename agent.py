@@ -953,8 +953,13 @@ def run_agent(
 
 
 def summarize_trace(trace: list[dict]) -> dict:
-    """把 trace 汇总成一行指标：总耗时、模型/搜索次数、失败次数、token 合计。"""
+    """把 trace 汇总成一行指标：总耗时、模型/搜索/地图调用次数、失败次数、token 合计。"""
     llm_events = [event for event in trace if event.get("type") == "llm"]
+    tool_events = [event for event in trace if event.get("type") == "tool"]
+
+    def _is_map(event: dict) -> bool:
+        return str(event.get("name") or "").startswith(MCP_TOOL_PREFIX)
+
     totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     for event in llm_events:
         usage = event.get("usage") or {}
@@ -963,9 +968,8 @@ def summarize_trace(trace: list[dict]) -> dict:
     return {
         "duration_ms": sum(int(event.get("duration_ms") or 0) for event in trace),
         "llm_calls": len(llm_events),
-        "searches": sum(
-            1 for event in trace if event.get("type") == "tool" and event.get("ok")
-        ),
+        "searches": sum(1 for event in tool_events if event.get("ok") and not _is_map(event)),
+        "mcp_calls": sum(1 for event in tool_events if event.get("ok") and _is_map(event)),
         "errors": sum(1 for event in trace if not event.get("ok")),
         **totals,
     }
