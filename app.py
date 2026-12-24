@@ -13,6 +13,7 @@ import streamlit as st
 from dotenv import load_dotenv
 
 import access
+import storage
 
 # set_page_config 必须是第一条 Streamlit 命令（早于访问 st.secrets）
 st.set_page_config(
@@ -426,13 +427,6 @@ def _conversation_markdown(messages: list[dict], location: str) -> str:
     return "\n".join(lines)
 
 
-def _feedback_path() -> Path:
-    override = os.getenv("AGENT_FEEDBACK_PATH", "").strip()
-    if override:
-        return Path(override)
-    return Path(__file__).with_name("feedback") / "feedback.jsonl"
-
-
 def _save_feedback(index: int, verdict: str, note: str) -> bool:
     messages = st.session_state.get("messages") or []
     if index < 0 or index >= len(messages):
@@ -453,15 +447,8 @@ def _save_feedback(index: int, verdict: str, note: str) -> bool:
         "answer": answer,
         "searches": _search_queries(st.session_state.get("last_trace") or []),
     }
-    try:
-        path = _feedback_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-        return True
-    except OSError:
-        logger.exception("保存反馈失败")
-        return False
+    # 优先走存储 MCP（storage_mcp.py），不可用时门面会降级直连 SQLite；不抛异常
+    return storage.add_feedback(record)
 
 
 def _render_feedback(index: int) -> None:
@@ -552,7 +539,7 @@ def _render_login_gate() -> None:
 def _render_quota(slot) -> None:
     limits = access.get_limits()
     session_used = int(st.session_state.get("quota_session_used", 0))
-    daily_used = access.read_daily_usage()
+    daily_used = storage.read_daily_usage()
     slot.caption(
         f"额度：本会话剩余 {max(0, limits['session'] - session_used)} 次 · "
         f"今日全站剩余 {max(0, limits['daily'] - daily_used)} 次"
@@ -747,7 +734,7 @@ if not prompt:
         messages = st.session_state.messages
         regenerate_reason = access.quota_block_reason(
             st.session_state.get("quota_session_used", 0),
-            access.read_daily_usage(),
+            storage.read_daily_usage(),
             quota_limits,
         )
         if regenerate_reason:
@@ -792,7 +779,7 @@ elif raw_prompt and not prompt:
 if prompt:
     block_reason = access.quota_block_reason(
         st.session_state.get("quota_session_used", 0),
-        access.read_daily_usage(),
+        storage.read_daily_usage(),
         quota_limits,
     )
     if block_reason:
@@ -802,7 +789,7 @@ if prompt:
         st.session_state.quota_session_used = (
             int(st.session_state.get("quota_session_used", 0)) + 1
         )
-        access.increment_daily_usage()
+        storage.increment_daily_usage()
         _render_quota(quota_slot)
 
 # 重新生成/重试时用户消息已经在历史里，不重复追加也不重复显示

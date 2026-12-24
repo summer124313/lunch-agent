@@ -1,6 +1,10 @@
 """访问控制与调用额度：密码校验、每日/每会话额度、secrets 桥接。
 
 这里只放纯逻辑（不依赖 Streamlit），方便离线测试；页面展示在 app.py。
+
+注意：阶段 6.1 起，页面读写反馈/每日额度走 `storage.py`（存储 MCP + SQLite）。
+本文件里的 `read_daily_usage` / `increment_daily_usage` 是旧的 JSON 文件实现，
+保留用于兼容旧数据（storage_store 迁移时会读同样的文件路径）和纯函数测试。
 """
 
 import hmac
@@ -24,6 +28,9 @@ SECRET_KEYS = (
     "AGENT_DAILY_LIMIT",
     "AGENT_USAGE_PATH",
     "AGENT_FEEDBACK_PATH",
+    "AGENT_STORAGE_DB",
+    "AGENT_STORAGE_MCP",
+    "AGENT_STORAGE_MCP_URL",
     "AGENT_DEBUG_UI",
 )
 REQUIRED_ENV_KEYS = ("MIMO_API_KEY", "DEEPSEEK_API_KEY")

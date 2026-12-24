@@ -4,12 +4,14 @@ import atexit
 import json
 import shutil
 import tempfile
+import sqlite3
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import agent
 import access
+import storage_store
 from streamlit.testing.v1 import AppTest
 
 APP_PATH = Path(__file__).resolve().parent.parent / "app.py"
@@ -158,7 +160,12 @@ def _base_env(monkeypatch, **overrides):
     monkeypatch.setenv("APP_PASSWORD", TEST_PASSWORD)
     monkeypatch.setenv("MIMO_API_KEY", "test-mimo-key")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "test-deepseek-key")
-    monkeypatch.setenv("AGENT_USAGE_PATH", str(_TEST_TMP / f"{uuid.uuid4().hex}.json"))
+    monkeypatch.setenv("AGENT_STORAGE_DB", str(_TEST_TMP / f"{uuid.uuid4().hex}.db"))
+    monkeypatch.setenv("AGENT_STORAGE_MCP", "off")
+    monkeypatch.delenv("AGENT_USAGE_PATH", raising=False)
+    monkeypatch.delenv("AGENT_FEEDBACK_PATH", raising=False)
+    monkeypatch.delenv("AGENT_STORAGE_MCP_URL", raising=False)
+    monkeypatch.delenv("AGENT_STORAGE_MCP_SCRIPT", raising=False)
     monkeypatch.delenv("AGENT_SESSION_LIMIT", raising=False)
     monkeypatch.delenv("AGENT_DAILY_LIMIT", raising=False)
     monkeypatch.delenv("AGENT_DEBUG_UI", raising=False)
@@ -274,22 +281,19 @@ def test_session_limit_blocks_extra_calls(monkeypatch):
 
 
 def test_daily_limit_blocks_across_sessions(monkeypatch):
-    usage_path = _TEST_TMP / f"daily_{uuid.uuid4().hex}.json"
+    db_path = _TEST_TMP / f"daily_{uuid.uuid4().hex}.db"
+    store = storage_store.StorageStore(db_path, migrate=False)
 
     app1, calls1 = _make_app(
         monkeypatch,
         lambda m, c, a: ("推荐老张面馆。", [_llm_event()]),
         AGENT_SESSION_LIMIT="10",
         AGENT_DAILY_LIMIT="1",
-        AGENT_USAGE_PATH=str(usage_path),
+        AGENT_STORAGE_DB=str(db_path),
     )
     app1.chat_input[0].set_value("国贸 30 午饭").run()
     assert len(calls1) == 1
-    saved = json.loads(usage_path.read_text(encoding="utf-8"))
-    assert saved == {
-        "date": datetime.now().strftime("%Y-%m-%d"),
-        "count": 1,
-    }
+    assert store.read_daily_usage() == 1
 
     # 第二个浏览器会话（新的 AppTest / 新的 session_state）也会被当天总额度拦住
     app2, calls2 = _make_app(
@@ -297,7 +301,7 @@ def test_daily_limit_blocks_across_sessions(monkeypatch):
         lambda m, c, a: ("不应调用", []),
         AGENT_SESSION_LIMIT="10",
         AGENT_DAILY_LIMIT="1",
-        AGENT_USAGE_PATH=str(usage_path),
+        AGENT_STORAGE_DB=str(db_path),
     )
     app2.chat_input[0].set_value("国贸 30 午饭").run()
     assert not app2.exception
@@ -307,24 +311,27 @@ def test_daily_limit_blocks_across_sessions(monkeypatch):
 
 
 def test_yesterdays_usage_does_not_count_today(monkeypatch, tmp_path):
-    usage_path = tmp_path / "usage.json"
+    db_path = tmp_path / "lunch.db"
+    store = storage_store.StorageStore(db_path, migrate=False)
     yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
-    usage_path.write_text(
-        json.dumps({"date": yesterday, "count": 999}), encoding="utf-8"
-    )
+    # 昨天已经用满 999 次：写进昨天的行，今天重新从 0 计
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO usage(day, count) VALUES (?, ?)", (yesterday, 999)
+        )
+    assert store.read_daily_usage() == 0
 
     app, calls = _make_app(
         monkeypatch,
         lambda m, c, a: ("推荐老张面馆。", [_llm_event()]),
         AGENT_SESSION_LIMIT="10",
         AGENT_DAILY_LIMIT="1",
-        AGENT_USAGE_PATH=str(usage_path),
+        AGENT_STORAGE_DB=str(db_path),
     )
     app.chat_input[0].set_value("国贸 30 午饭").run()
     assert len(calls) == 1
-    saved = json.loads(usage_path.read_text(encoding="utf-8"))
-    assert saved["count"] == 1
-    assert saved["date"] == datetime.now().strftime("%Y-%m-%d")
+    assert store.read_daily_usage() == 1
+    assert store.read_daily_usage(yesterday) == 999
 
 
 def test_failed_call_still_consumes_quota(monkeypatch):

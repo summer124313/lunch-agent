@@ -8,6 +8,7 @@ import uuid
 from pathlib import Path
 
 import agent
+import storage_store
 import tools
 from streamlit.testing.v1 import AppTest
 
@@ -53,7 +54,13 @@ def _prepare_env(monkeypatch, **overrides):
     monkeypatch.setenv("APP_PASSWORD", TEST_PASSWORD)
     monkeypatch.setenv("MIMO_API_KEY", "test-mimo-key")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "test-deepseek-key")
-    monkeypatch.setenv("AGENT_USAGE_PATH", str(_TEST_TMP / f"{uuid.uuid4().hex}.json"))
+    # 每条用例独立 SQLite；界面测试走直连模式，避免每条用例起一次 stdio MCP 子进程
+    monkeypatch.setenv("AGENT_STORAGE_DB", str(_TEST_TMP / f"{uuid.uuid4().hex}.db"))
+    monkeypatch.setenv("AGENT_STORAGE_MCP", "off")
+    monkeypatch.delenv("AGENT_USAGE_PATH", raising=False)
+    monkeypatch.delenv("AGENT_FEEDBACK_PATH", raising=False)
+    monkeypatch.delenv("AGENT_STORAGE_MCP_URL", raising=False)
+    monkeypatch.delenv("AGENT_STORAGE_MCP_SCRIPT", raising=False)
     monkeypatch.delenv("AGENT_SESSION_LIMIT", raising=False)
     monkeypatch.delenv("AGENT_DAILY_LIMIT", raising=False)
     monkeypatch.delenv("AGENT_DEBUG_UI", raising=False)
@@ -509,14 +516,16 @@ def test_answer_without_rating_does_not_show_rating_badge(monkeypatch):
     assert "⭐" not in rendered  # 答案里没有评分，界面不会自己编一个
 
 
-def test_feedback_flow_writes_jsonl(monkeypatch, tmp_path):
-    feedback_file = tmp_path / "feedback.jsonl"
-    monkeypatch.setenv("AGENT_FEEDBACK_PATH", str(feedback_file))
+def test_feedback_flow_writes_storage(monkeypatch, tmp_path):
+    db_file = tmp_path / "lunch.db"
+    store = storage_store.StorageStore(db_file, migrate=False)
 
     def responder(messages, city, area):
         return "推荐 A 店。", [_llm_event()]
 
-    app, _calls = _make_app(monkeypatch, responder)
+    app, _calls = _make_app(
+        monkeypatch, responder, AGENT_STORAGE_DB=str(db_file)
+    )
     app.run()
     app.chat_input[0].set_value("国贸 40 午饭").run()
     assert "feedback_up" in [button.key for button in app.button]
@@ -527,9 +536,9 @@ def test_feedback_flow_writes_jsonl(monkeypatch, tmp_path):
     app.button(key="feedback_submit").click().run()
 
     assert not app.exception
-    assert feedback_file.exists()
-    line = feedback_file.read_text(encoding="utf-8").strip()
-    record = json.loads(line)
+    items = store.list_feedback(limit=5)
+    assert len(items) == 1
+    record = items[0]
     assert record["verdict"] == "up"
     assert record["note"] == "推荐很准"
     assert record["city"] == "北京"
