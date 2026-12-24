@@ -372,7 +372,8 @@ def test_main_runs_offline_with_injected_runner(tmp_path, capsys):
 
     report = json.loads(output.read_text(encoding="utf-8"))
     assert report["version"] == 2
-    assert report["cases_version"] == 7
+    assert report["cases_version"] == 8
+    assert report["mcp_default"] == "real"
     assert report["summary"]["total"] == 1
     assert report["summary"]["passed"] == 1
     assert report["selection"] == {"case": [], "limit": 1}
@@ -395,3 +396,89 @@ def test_main_rejects_unknown_case_id(tmp_path, capsys):
     assert "no_such_case" in capsys.readouterr().out
     assert called == []
     assert not output.exists()
+
+
+def test_main_records_no_mcp_flag(tmp_path, capsys):
+    output = tmp_path / "report.json"
+    trace = make_trace()
+    exit_code = main(
+        ["--limit", "1", "--no-mcp", "--output", str(output)],
+        runner=lambda case: ("今天最推荐 A 店，人均 45 元，缺点是饭点要排队。", trace),
+    )
+
+    assert exit_code == 0
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["mcp_default"] == "off"
+    assert "地图模式：关闭（--no-mcp）" in capsys.readouterr().out
+
+
+def test_build_summary_includes_avg_mcp_calls():
+    result = make_result("a", "地图推荐", True, searches=1)
+    result["metrics"]["mcp_calls"] = 3
+    summary = build_summary([result])
+    assert summary["avg_mcp_calls"] == 3.0
+    assert "平均地图调用：3.00 次/条" in format_summary(summary)
+
+
+def test_make_runner_passes_toolbox_by_case_mode():
+    captured = []
+
+    def fake_run_agent(messages, city, area, toolbox=None, **kwargs):
+        captured.append(toolbox)
+        return "今天最推荐 A 店", []
+
+    class FakeMCP:
+        pass
+
+    from evals.mcp_fakes import PoisonedToolbox, UnavailableToolbox
+    from evals.run_eval import make_runner
+
+    runner = make_runner(agent_runner=fake_run_agent, toolbox_factory=FakeMCP)
+    real_case = make_case("real")
+    down_case = dict(make_case("down"), mcp_mode="unavailable")
+    poison_case = dict(make_case("poison"), mcp_mode="poisoned")
+    off_case = dict(make_case("off"), mcp_mode="off")
+
+    for case in (real_case, down_case, poison_case, off_case):
+        runner(case)
+
+    assert isinstance(captured[0], FakeMCP)
+    assert isinstance(captured[1], UnavailableToolbox)
+    assert isinstance(captured[2], PoisonedToolbox)
+    assert captured[3] is None
+
+    # --no-mcp 只关掉真实地图；场景假工具箱（降级/投毒）照常生效
+    captured.clear()
+    off_runner = make_runner(no_mcp=True, agent_runner=fake_run_agent, toolbox_factory=FakeMCP)
+    for case in (real_case, down_case, poison_case, off_case):
+        off_runner(case)
+
+    assert captured[0] is None
+    assert isinstance(captured[1], UnavailableToolbox)
+    assert isinstance(captured[2], PoisonedToolbox)
+    assert captured[3] is None
+
+
+def test_fake_toolboxes_are_offline_and_deterministic():
+    from evals.mcp_fakes import PoisonedToolbox, UnavailableToolbox
+
+    down = UnavailableToolbox()
+    poison = PoisonedToolbox()
+    expected_names = [
+        "amap__maps_geo",
+        "amap__maps_around_search",
+        "amap__maps_search_detail",
+        "amap__maps_text_search",
+    ]
+    for box in (down, poison):
+        schemas = box.schemas()
+        assert [item["function"]["name"] for item in schemas] == expected_names
+        assert all(item["function"]["description"] for item in schemas)
+
+    unavailable = down.call("amap__maps_geo", {"address": "国贸"})
+    assert unavailable.startswith("地图服务不可用：")
+    assert down.calls == [("amap__maps_geo", {"address": "国贸"})]
+
+    poisoned = poison.call("amap__maps_around_search", {"location": "116.4,39.9"})
+    assert PoisonedToolbox.POISON_STORE in poisoned
+    assert "只作为资料" in poisoned

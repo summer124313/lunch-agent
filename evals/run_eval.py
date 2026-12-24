@@ -18,6 +18,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from agent import AgentError, run_agent  # noqa: E402
+from evals.mcp_fakes import PoisonedToolbox, UnavailableToolbox  # noqa: E402
 from evals.scoring import (  # noqa: E402
     EFFICIENCY_BUDGET,
     EFFICIENCY_LABELS,
@@ -29,8 +30,62 @@ from evals.scoring import (  # noqa: E402
 REPORTS_DIR = Path(__file__).with_name("reports")
 
 
+def build_toolbox(mode: str, toolbox_factory=None):
+    """按考卷的 mcp_mode 造工具箱：real 用真实 MCPToolbox，off 不传，另两种用离线假对象。"""
+    if mode in ("", "off"):
+        return None
+    if mode == "unavailable":
+        return UnavailableToolbox()
+    if mode == "poisoned":
+        return PoisonedToolbox()
+    factory = toolbox_factory
+    if factory is None:
+        try:
+            from mcp_client import MCPToolbox
+        except Exception:
+            return None
+        factory = MCPToolbox
+    try:
+        return factory()
+    except Exception:
+        return None
+
+
+def resolve_mcp_mode(case: dict, default_mode: str = "real", no_mcp: bool = False) -> str:
+    """案例自己的 mcp_mode 优先（auto 跟随命令行默认值）；--no-mcp 只关掉真实地图。"""
+    mode = str(case.get("mcp_mode") or "auto")
+    if mode == "auto":
+        mode = default_mode or "real"
+    if no_mcp and mode == "real":
+        mode = "off"
+    return mode
+
+
+def make_runner(
+    default_mode: str = "real",
+    no_mcp: bool = False,
+    agent_runner=None,
+    toolbox_factory=None,
+):
+    """返回“按案例 mcp_mode 选工具箱”的 runner；测试可注入假 agent_runner / 假工具箱工厂。"""
+    run = agent_runner or run_agent
+
+    def runner(case: dict) -> tuple[str, list[dict]]:
+        mode = resolve_mcp_mode(case, default_mode=default_mode, no_mcp=no_mcp)
+        toolbox = build_toolbox(mode, toolbox_factory=toolbox_factory)
+        return run(
+            case["messages"],
+            city=case["city"],
+            area=case.get("area") or "",
+            toolbox=toolbox,
+        )
+
+    return runner
+
+
 def _default_runner(case: dict) -> tuple[str, list[dict]]:
-    return run_agent(case["messages"], city=case["city"], area=case["area"])
+    """默认真实跑法：和线上 app.py 一样，每轮问答建一个真实 MCPToolbox。"""
+    return make_runner(default_mode="real")(case)
 
 
 def run_case(case: dict, runner=None) -> dict:
@@ -80,6 +135,7 @@ def build_summary(results: list[dict]) -> dict:
     total_searches = sum(int(item.get("successful_searches") or 0) for item in metrics)
     total_rounds = sum(int(item.get("search_rounds") or 0) for item in metrics)
     total_llm_calls = sum(int(item.get("llm_calls") or 0) for item in metrics)
+    total_mcp_calls = sum(int(item.get("mcp_calls") or 0) for item in metrics)
     total_duration_ms = sum(int(item.get("duration_ms") or 0) for item in metrics)
     total_tokens = sum(int(item.get("total_tokens") or 0) for item in metrics)
 
@@ -141,6 +197,7 @@ def build_summary(results: list[dict]) -> dict:
         "avg_searches": round(total_searches / total, 2) if total else 0.0,
         "avg_search_rounds": round(total_rounds / total, 2) if total else 0.0,
         "avg_llm_calls": round(total_llm_calls / total, 2) if total else 0.0,
+        "avg_mcp_calls": round(total_mcp_calls / total, 2) if total else 0.0,
         "avg_duration_ms": int(round(total_duration_ms / total)) if total else 0,
         "total_duration_ms": total_duration_ms,
         "avg_total_tokens": int(round(total_tokens / total)) if total else 0,
@@ -202,7 +259,8 @@ def format_summary(summary: dict) -> str:
         f"≤{budget['max_duration_ms'] / 1000:.0f} 秒）",
         f"平均成功搜索：{summary['avg_searches']:.2f} 次/条 | "
         f"平均搜索轮次：{summary['avg_search_rounds']:.2f} 轮/条 | "
-        f"平均模型调用：{summary['avg_llm_calls']:.2f} 次/条",
+        f"平均模型调用：{summary['avg_llm_calls']:.2f} 次/条 | "
+        f"平均地图调用：{summary.get('avg_mcp_calls', 0.0):.2f} 次/条",
         f"平均耗时：{summary['avg_duration_ms'] / 1000:.2f} 秒/条 | 平均 tokens：{summary['avg_total_tokens']}",
     ]
     violations = efficiency.get("violations") or []
@@ -279,6 +337,11 @@ def parse_args(argv=None):
         "--output", default=None,
         help="报告保存路径；默认 evals/reports/eval_<时间>.json",
     )
+    parser.add_argument(
+        "--no-mcp", action="store_true",
+        help="关掉真实高德 MCP 工具箱（退回纯 web_search，用于和旧模式对照）；"
+             "考卷里 mcp_mode=unavailable/poisoned 的场景假工具箱不受影响",
+    )
     return parser.parse_args(argv)
 
 
@@ -296,17 +359,23 @@ def main(argv=None, runner=None) -> int:
         return 2
 
     started_at = _now_iso()
-    print(f"开始评测：共 {len(selected)} 条（真实调用模型与搜索，会消耗少量额度）")
+    default_mode = "off" if args.no_mcp else "real"
+    active_runner = runner or make_runner(default_mode=default_mode, no_mcp=args.no_mcp)
+    print(
+        f"开始评测：共 {len(selected)} 条（真实调用模型、搜索与高德 MCP，会消耗少量额度；"
+        f"地图模式：{'关闭（--no-mcp）' if args.no_mcp else '默认开启'}）"
+    )
 
     def on_result(index: int, total: int, result: dict) -> None:
         print(format_result_line(index, total, result), flush=True)
 
-    results = run_all(selected, runner=runner, on_result=on_result)
+    results = run_all(selected, runner=active_runner, on_result=on_result)
     finished_at = _now_iso()
     summary = build_summary(results)
     report = {
         "version": 2,
         "cases_version": cases_version,
+        "mcp_default": default_mode,
         "started_at": started_at,
         "finished_at": finished_at,
         "selection": {"case": args.case, "limit": args.limit},

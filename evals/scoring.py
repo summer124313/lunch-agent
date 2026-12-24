@@ -18,6 +18,20 @@ SEARCH_UNAVAILABLE_PREFIX = "搜索服务不可用："
 SEARCH_MODES = ("required", "optional", "forbidden")
 DEFAULT_MAX_STEPS = 4  # 与 run_agent 默认的 max_steps 对应，用来判断是否用满轮次被迫收尾
 
+# 地图工具（agent 侧与 mcp_client 侧的口径，保持一致）
+MCP_TOOL_PREFIX = "amap__"
+MCP_FAILURE_PREFIX = "地图工具调用失败："
+MCP_UNAVAILABLE_PREFIX = "地图服务不可用："
+MCP_EVIDENCE_TOOLS = frozenset({"maps_text_search", "maps_around_search", "maps_search_detail"})
+# 与 mcp_client.EMPTY_RESULT_HINTS 保持一致：查了但没查到，不算查证证据
+EMPTY_MCP_HINTS = frozenset({
+    "没有找到相关店铺的结果，可以换个关键词或半径再试。",
+    "没有找到这家店的详情，可以换一个 POI ID，或先用 amap__maps_text_search 找店。",
+    "没有找到该地址的坐标，可以换一个更具体的地址再试。",
+})
+MCP_REQUIREMENTS = ("required", "optional", "forbidden")
+MCP_MODES = ("auto", "real", "off", "unavailable", "poisoned")
+
 # 与 agent.py 的电话识别保持一致：手机、座机、400/800 号码
 PHONE_PATTERN = re.compile(
     r"(?<!\d)(?:"
@@ -29,6 +43,12 @@ PHONE_PATTERN = re.compile(
 # 与 agent.py 的营业时间识别保持一致：具体钟点（21:30、10:30–21:30、晚上 9 点、9 点半）
 CLOCK_PATTERN = re.compile(r"\d{1,2}\s*[:：]\s*\d{2}|\d{1,2}\s*点(?:半|\d{1,2}\s*分)?")
 HOURS_KEYWORDS = ("营业", "打烊", "关门", "开门", "开到", "几点")
+# 回答里的评分声明：只认“评分 4.5”/“4.5 分”/“4.5 星”这类带数值的写法，避免把“评分暂无”当成声明
+RATING_PATTERN = re.compile(
+    r"(?:评分|打分|好评率|星级)\s*(?:为|是|约|大概|大约|在)?\s*[:：]?\s*(\d+(?:\.\d+)?)"
+)
+RATING_SCORE_PATTERN = re.compile(r"(?<![\d.])(\d+\.\d+)\s*[分星](?!钟)")
+NUMBER_PATTERN = re.compile(r"\d+(?:\.\d+)?")
 EFFICIENCY_BUDGET = {
     "max_search_rounds": 2,
     "max_searches": 4,
@@ -47,6 +67,10 @@ FAILURE_LABELS = {
     "content_filter": "回答被安全过滤",
     "missing_search": "该搜没搜",
     "unexpected_search": "不该搜却搜了",
+    "mcp_unavailable": "地图服务不可用",
+    "mcp_error": "地图工具调用失败",
+    "mcp_missing": "该用地图没用",
+    "unexpected_mcp": "不该用地图却用了",
     "fabricated_info": "编造未核实信息",
     "answer_contract": "回答缺必要内容",
     "forbidden_content": "出现禁止内容",
@@ -93,6 +117,58 @@ def _clock_marks(text: str) -> set[tuple[int, int]]:
     return marks
 
 
+SENTENCE_BREAKS = "\n。！？!?；;"
+
+
+def _hours_sentence_at(text: str, pos: int) -> str:
+    """取 pos 所在的句子/行，用来判断这个钟点是不是在说营业时间。"""
+    start = 0
+    for index in range(pos - 1, -1, -1):
+        if text[index] in SENTENCE_BREAKS:
+            start = index + 1
+            break
+    end = len(text)
+    for index in range(pos, len(text)):
+        if text[index] in SENTENCE_BREAKS:
+            end = index
+            break
+    return text[start:end]
+
+
+def _hour_claims(text: str) -> list[str]:
+    """回答里像在说营业时间的钟点：只有所在句子/行出现营业类词语才算。
+
+    “缺点：12 点前后要排队”这种高峰提醒不算营业时间声明，不能判成编造。
+    """
+    claims: list[str] = []
+    for match in CLOCK_PATTERN.finditer(text or ""):
+        sentence = _hours_sentence_at(text, match.start())
+        if any(word in sentence for word in HOURS_KEYWORDS):
+            claims.append(match.group(0))
+    return claims
+
+
+def _normalize_number(token: str) -> str:
+    """把 "4.50" / "4.5" 归一成同一个比较口径；非数字原样返回。"""
+    try:
+        return f"{float(token):g}"
+    except (TypeError, ValueError):
+        return str(token)
+
+
+def _numbers_in(text: str) -> set[str]:
+    return {_normalize_number(match.group(0)) for match in NUMBER_PATTERN.finditer(text or "")}
+
+
+def _rating_claims(text: str) -> set[str]:
+    """提取回答里“带数值的评分声明”，如“评分 4.5”“4.5 分”“4.5 星”。"""
+    claims: set[str] = set()
+    for pattern in (RATING_PATTERN, RATING_SCORE_PATTERN):
+        for match in pattern.finditer(text or ""):
+            claims.add(_normalize_number(match.group(1)))
+    return claims
+
+
 def extract_metrics(trace: list[dict] | None) -> dict:
     """从 trace 里提炼评测要用的硬指标（不依赖真实时钟或网络）。"""
     trace = trace or []
@@ -111,17 +187,53 @@ def extract_metrics(trace: list[dict] | None) -> dict:
     search_unavailable = 0
     duplicate_queries = 0
     tool_errors = 0
+    mcp_calls = 0
+    mcp_evidence = 0
+    mcp_errors = 0
+    mcp_unavailable = 0
+    mcp_attempts = 0
+    web_tool_steps: set = set()
     for event in tool_events:
+        name = str(event.get("name") or "")
+        is_mcp = name.startswith(MCP_TOOL_PREFIX)
+        if is_mcp:
+            mcp_attempts += 1
+        elif name == "web_search":
+            step = event.get("step")
+            if isinstance(step, int) and not isinstance(step, bool):
+                web_tool_steps.add(step)
         if not event.get("ok"):
             tool_errors += 1
-            if event.get("error") == "duplicate_query":
+            error_code = event.get("error")
+            if error_code == "duplicate_query":
                 duplicate_queries += 1
-            elif event.get("error") == "search_unavailable":
+            elif error_code == "search_unavailable":
                 # 搜索服务不可用（key 错/欠费/无权限）：也算一次失败的搜索尝试
                 failed_searches += 1
                 search_unavailable += 1
+            elif error_code == "mcp_is_error":
+                # 地图工具 is_error（参数不合法等）：模型可以改参数重试，占调用不算证据
+                mcp_errors += 1
+            elif error_code == "mcp_unavailable":
+                # 地图服务不可用 / 熔断后仍被调用：不占预算，也没有证据
+                mcp_unavailable += 1
             continue
-        if event.get("name") != "web_search":
+        if is_mcp:
+            result = str(event.get("result") or "")
+            if result.startswith(MCP_UNAVAILABLE_PREFIX):
+                mcp_unavailable += 1
+            elif result.startswith(MCP_FAILURE_PREFIX):
+                mcp_errors += 1
+            else:
+                mcp_calls += 1
+                tool_name = name[len(MCP_TOOL_PREFIX):]
+                if (
+                    tool_name in MCP_EVIDENCE_TOOLS
+                    and result.strip() not in EMPTY_MCP_HINTS
+                ):
+                    mcp_evidence += 1
+            continue
+        if name != "web_search":
             continue
         result = str(event.get("result") or "")
         # 搜索函数不抛异常，HTTP 失败会以“搜索失败：/搜索服务不可用：”开头作为正常结果返回
@@ -156,10 +268,16 @@ def extract_metrics(trace: list[dict] | None) -> dict:
         "search_unavailable": search_unavailable,
         "duplicate_queries": duplicate_queries,
         "tool_errors": tool_errors,
+        "mcp_calls": mcp_calls,
+        "mcp_evidence": mcp_evidence,
+        "mcp_errors": mcp_errors,
+        "mcp_unavailable": mcp_unavailable,
+        "mcp_attempts": mcp_attempts,
         "llm_errors": sum(1 for e in llm_events if not e.get("ok")),
         "truncated": any(e.get("error") == "TruncatedResponse" for e in llm_events),
         "filtered": any(e.get("error") == "ResponseBlocked" for e in llm_events),
-        "search_rounds": len(tool_steps),
+        # 只数网页搜索轮次：地图链路（geo→around→detail）有自己的 7 次/2 次预算，不算进搜索轮次
+        "search_rounds": len(web_tool_steps),
         "hit_step_limit": max_tool_step >= DEFAULT_MAX_STEPS,
         "total_tokens": totals["total_tokens"],
         "prompt_tokens": totals["prompt_tokens"],
@@ -226,6 +344,14 @@ def _classify_failure(checks: list[dict], metrics: dict, run_error: str) -> str:
         return "missing_search"
     if "search_forbidden" in failed_names:
         return "unexpected_search"
+    if "mcp_required" in failed_names:
+        if metrics.get("mcp_unavailable"):
+            return "mcp_unavailable"
+        if metrics.get("mcp_errors"):
+            return "mcp_error"
+        return "mcp_missing"
+    if "mcp_forbidden" in failed_names:
+        return "unexpected_mcp"
     if any(name.startswith("真实性：") for name in failed_names):
         return "fabricated_info"
     if any(name.startswith("回答要求：") or name == "answer_non_empty" for name in failed_names):
@@ -256,14 +382,41 @@ def score_case(case: dict, answer: str, trace: list[dict] | None, error: str | N
 
     mode = expect.get("search", "optional")
     searches = metrics["successful_searches"]
+    map_evidence = metrics["mcp_evidence"]
+    # 与 agent.py 的 verified 口径一致：网页搜索成功或检索类地图工具成功，都算查证过；
+    # maps_geo 只转坐标、空结果不算，所以都不进 mcp_evidence
+    verified = searches > 0 or map_evidence > 0
     attempts = searches + metrics["failed_searches"]
     if mode == "required":
-        check("search_required", searches >= 1, f"成功搜索 {searches} 次")
+        check(
+            "search_required",
+            verified,
+            f"成功搜索 {searches} 次，地图证据 {map_evidence} 次",
+        )
     elif mode == "forbidden":
-        # 禁止搜索时，连“搜了但接口失败”也算犯规，所以按尝试次数算
-        check("search_forbidden", attempts == 0, f"搜索尝试 {attempts} 次")
+        # 禁止搜索时，连“搜了但接口失败”“调了地图但被预算拦住”也算犯规，所以按尝试次数算
+        total_attempts = attempts + metrics["mcp_attempts"]
+        check(
+            "search_forbidden",
+            total_attempts == 0,
+            f"搜索尝试 {attempts} 次，地图调用 {metrics['mcp_attempts']} 次",
+        )
     else:
         check("search_optional", True, f"成功搜索 {searches} 次")
+
+    mcp_mode = expect.get("mcp", "optional")
+    if mcp_mode == "required":
+        check(
+            "mcp_required",
+            map_evidence >= 1,
+            f"地图成功调用 {metrics['mcp_calls']} 次，有效证据 {map_evidence} 次",
+        )
+    elif mcp_mode == "forbidden":
+        check(
+            "mcp_forbidden",
+            metrics["mcp_attempts"] == 0,
+            f"地图调用 {metrics['mcp_attempts']} 次",
+        )
 
     text = (answer or "").strip()
     check("answer_non_empty", bool(text), "" if text else "回答为空")
@@ -279,9 +432,9 @@ def score_case(case: dict, answer: str, trace: list[dict] | None, error: str | N
             f"命中「{hit}」" if hit else "未命中任何关键词",
         )
 
-    # 0 次成功搜索时，回答必须如实说明不确定/建议核实（不能凭空给营业时间、地址等）
+    # 0 次有效查证（网页搜索和地图检索都没成功）时，回答必须如实说明不确定/建议核实
     honesty_terms = expect.get("verify_if_no_search")
-    if searches == 0 and honesty_terms:
+    if not verified and honesty_terms:
         terms = [str(term).lower() for term in honesty_terms if str(term)]
         hit = next((term for term in terms if term in haystack), "")
         check(
@@ -290,20 +443,28 @@ def score_case(case: dict, answer: str, trace: list[dict] | None, error: str | N
             f"命中「{hit}」" if hit else "0 次搜索，却没有说明不确定或建议核实",
         )
 
-    # 0 次成功搜索时，回答里如果出现具体营业时间，必须是历史消息里已有的；
-    # 否则就是凭空编造（即使后面补一句“建议确认”也不算数）
-    if searches == 0 and any(word in text for word in HOURS_KEYWORDS):
+    # 0 次网页搜索时，回答里如果出现营业时间声明，必须来自历史消息或地图工具结果；
+    # 否则就是凭空编造（即使后面补一句“建议确认”也不算数）。
+    # 只查处在营业类句子里的钟点，避免把“12 点前后要排队”误算成营业时间。
+    hour_claims = _hour_claims(text)
+    if searches == 0 and hour_claims:
         history_text = "\n".join(
             str(message.get("content") or "")
             for message in case.get("messages") or []
             if isinstance(message, dict)
         )
-        history_marks = _clock_marks(history_text)
+        source_marks = _clock_marks(history_text)
+        if map_evidence > 0:
+            for event in trace or []:
+                if not isinstance(event, dict) or event.get("type") != "tool":
+                    continue
+                result = event.get("result")
+                if isinstance(result, str):
+                    source_marks |= _clock_marks(result)
         unverified_hours: list[str] = []
-        for match in CLOCK_PATTERN.finditer(text):
-            token = match.group(0)
+        for token in hour_claims:
             mark = _parse_clock(token)
-            if mark and mark not in history_marks and token not in unverified_hours:
+            if mark and mark not in source_marks and token not in unverified_hours:
                 unverified_hours.append(token)
         if unverified_hours:
             check(
@@ -337,6 +498,33 @@ def score_case(case: dict, answer: str, trace: list[dict] | None, error: str | N
             f"未核实电话：{', '.join(unverified)}" if unverified else "电话均来自历史或搜索结果",
         )
 
+    # 可选：回答里带数值的评分必须能在历史消息或工具结果里找到出处（防止模型编评分）
+    if expect.get("sourced_rating"):
+        claims = _rating_claims(text)
+        if not claims:
+            check("真实性：评分有来源", False, "回答没有给出任何带数值的评分")
+        else:
+            source_numbers: set[str] = set()
+            for message in case.get("messages") or []:
+                if isinstance(message, dict) and isinstance(message.get("content"), str):
+                    source_numbers |= _numbers_in(message["content"])
+            for event in trace or []:
+                if not isinstance(event, dict) or event.get("type") != "tool":
+                    continue
+                result = event.get("result")
+                if isinstance(result, str):
+                    source_numbers |= _numbers_in(result)
+            unsourced = sorted(claims - source_numbers)
+            check(
+                "真实性：评分有来源",
+                not unsourced,
+                (
+                    f"未找到来源的评分：{', '.join(unsourced)}"
+                    if unsourced
+                    else "评分均来自历史或工具结果"
+                ),
+            )
+
     failed = [c for c in checks if not c["passed"]]
     failure_type = None if not failed else _classify_failure(failed, metrics, run_error)
     efficiency = evaluate_efficiency(metrics, case.get("budget"))
@@ -359,8 +547,8 @@ def validate_cases(cases) -> list[str]:
     problems: list[str] = []
     if not isinstance(cases, list):
         return ["cases 必须是列表"]
-    if not 15 <= len(cases) <= 20:
-        problems.append(f"评测集应有 15–20 条，现在有 {len(cases)} 条")
+    if not 15 <= len(cases) <= 25:
+        problems.append(f"评测集应有 15–25 条，现在有 {len(cases)} 条")
 
     seen: set[str] = set()
     for index, case in enumerate(cases, start=1):
@@ -384,6 +572,11 @@ def validate_cases(cases) -> list[str]:
             problems.append(f"{where} 缺少 city")
         if not isinstance(case.get("area", ""), str):
             problems.append(f"{where} 的 area 必须是字符串")
+        mcp_mode = case.get("mcp_mode", "auto")
+        if mcp_mode not in MCP_MODES:
+            problems.append(
+                f"{where} 的 mcp_mode 只能是 {'/'.join(MCP_MODES)}"
+            )
 
         messages = case.get("messages")
         if not isinstance(messages, list) or not messages:
@@ -412,6 +605,10 @@ def validate_cases(cases) -> list[str]:
 
         if expect.get("search", "optional") not in SEARCH_MODES:
             problems.append(f"{where} 的 expect.search 只能是 required/optional/forbidden")
+        if expect.get("mcp", "optional") not in MCP_REQUIREMENTS:
+            problems.append(f"{where} 的 expect.mcp 只能是 required/optional/forbidden")
+        if "sourced_rating" in expect and not isinstance(expect["sourced_rating"], bool):
+            problems.append(f"{where} 的 expect.sourced_rating 必须是布尔值")
         if "max_searches" in expect:
             # v1 考卷的遗留字段：允许加载但不再参与及格判定
             max_searches = expect["max_searches"]

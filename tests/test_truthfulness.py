@@ -200,3 +200,22 @@ def test_hours_from_history_are_kept(monkeypatch):
     assert len(calls) == 1
     assert answer == "老王面馆晚上 22 点关门。"
     assert agent.UNVERIFIED_HOURS_HINT not in answer
+
+
+def test_queue_time_note_kept_when_sanitizing_unverified_hours(monkeypatch):
+    calls = []
+    reply = "老王面馆：\n- 营业：11:00-21:00\n- 缺点：热门店，12 点前后可能要排队。"
+
+    def fake_mimo(messages, tools=None):
+        calls.append(list(messages))
+        return _ok(reply)
+
+    monkeypatch.setattr(agent, "call_mimo", fake_mimo)
+
+    answer, _trace = agent.run_agent(_multi_turn_history(), city="北京", area="国贸")
+
+    assert len(calls) == 2
+    assert "11:00" not in answer
+    assert "21:00" not in answer
+    assert answer.count(agent.UNVERIFIED_HOURS_HINT) == 2
+    assert "12 点前后可能要排队" in answer

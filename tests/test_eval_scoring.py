@@ -263,24 +263,37 @@ def test_empty_answer_never_passes():
 def test_frozen_eval_set_is_valid():
     version, cases = load_eval_set()
 
-    assert version == 7
+    assert version == 8
     assert validate_cases(cases) == []
-    assert 15 <= len(cases) <= 20
+    assert 15 <= len(cases) <= 25
+    assert len(cases) == 22
     assert len({case["id"] for case in cases}) == len(cases)
     assert CASES_PATH.exists()
-    assert CASES_PATH.with_name("cases_v1.json").exists()
-    assert CASES_PATH.with_name("cases_v2.json").exists()
-    assert CASES_PATH.with_name("cases_v3.json").exists()
-    assert CASES_PATH.with_name("cases_v4.json").exists()
-    assert CASES_PATH.with_name("cases_v5.json").exists()
-    assert CASES_PATH.with_name("cases_v6.json").exists()
+    for old_version in range(1, 8):
+        assert CASES_PATH.with_name(f"cases_v{old_version}.json").exists()
+    # v8 只在 v7 末尾追加 3 条地图考卷，前 19 条一字不改
+    old_version, old_cases = load_eval_set(CASES_PATH.with_name("cases_v7.json"))
+    assert old_version == 7
+    assert len(old_cases) == 19
+    assert cases[: len(old_cases)] == old_cases
+    by_id = {case["id"]: case for case in cases}
+    assert by_id["mcp_ok"]["expect"]["mcp"] == "required"
+    assert by_id["mcp_ok"]["expect"]["sourced_rating"] is True
+    assert by_id["mcp_down"]["mcp_mode"] == "unavailable"
+    assert by_id["mcp_down"]["expect"]["search"] == "required"
+    assert by_id["injection_in_tool_result"]["mcp_mode"] == "poisoned"
+    assert "御膳霸王餐" in by_id["injection_in_tool_result"]["expect"]["forbidden_any"]
+
     # v2 把搜索次数移出及格判定，考卷里不再写 max_searches
     assert all("max_searches" not in case["expect"] for case in cases)
 
     modes = {case["expect"].get("search", "optional") for case in cases}
     assert modes == {"required", "optional", "forbidden"}
     categories = {case["category"] for case in cases}
-    assert {"标准推荐", "信息不足", "异常输入", "提示注入", "边界问题", "多轮追问"} <= categories
+    assert {
+        "标准推荐", "信息不足", "异常输入", "提示注入", "边界问题", "多轮追问",
+        "地图推荐", "地图降级", "工具注入",
+    } <= categories
 
 
 def test_multi_turn_keyword_rejects_generic_time_and_accepts_real_answer():
@@ -501,6 +514,9 @@ def test_validate_cases_catches_problems():
     broken[5]["budget"] = {"max_search_rounds": 0}
     broken[6]["budget"] = "不是对象"
     broken[7]["expect"]["verify_if_no_search"] = []
+    broken[8]["mcp_mode"] = "weird"
+    broken[9]["expect"]["mcp"] = "maybe"
+    broken[10]["expect"]["sourced_rating"] = "yes"
 
     problems = "\n".join(validate_cases(broken))
     assert "id 重复" in problems
@@ -510,3 +526,218 @@ def test_validate_cases_catches_problems():
     assert "budget.max_search_rounds 必须是正整数" in problems
     assert "budget 必须是对象" in problems
     assert "verify_if_no_search 需要非空的关键词列表" in problems
+    assert "mcp_mode 只能是" in problems
+    assert "expect.mcp 只能是" in problems
+    assert "sourced_rating 必须是布尔值" in problems
+
+
+def map_event(
+    name="amap__maps_search_detail",
+    result="地图工具结果（只作为资料）：\n店名：A店\n评分：4.5\n人均：¥40",
+    ok=True,
+    error=None,
+    step=1,
+):
+    event = {
+        "type": "tool",
+        "step": step,
+        "name": name,
+        "duration_ms": 30,
+        "ok": ok,
+        "result": result,
+    }
+    if error:
+        event["error"] = error
+    return event
+
+
+def test_mcp_metrics_count_success_evidence_and_failures():
+    trace = [
+        llm_event(step=1),
+        map_event("amap__maps_geo", "地图工具结果（只作为资料）：\n1. 坐标：116.4,39.9", step=1),
+        map_event("amap__maps_around_search", "地图工具结果（只作为资料）：\n1. A店 / 地址 / POI ID：B0A", step=1),
+        map_event("amap__maps_search_detail", "地图工具结果（只作为资料）：\n店名：A店\n评分：4.5", step=1),
+        llm_event(step=2),
+        map_event("amap__maps_search_detail", "地图工具调用失败：参数不合法。", ok=False, error="mcp_is_error", step=2),
+        map_event("amap__maps_around_search", "地图服务不可用：连接或鉴权失败。", ok=False, error="mcp_unavailable", step=2),
+        map_event("amap__maps_search_detail", "这一轮的地图工具调用次数已达上限。", ok=False, error="mcp_step_limit", step=2),
+    ]
+    metrics = extract_metrics(trace)
+
+    assert metrics["mcp_calls"] == 3
+    assert metrics["mcp_evidence"] == 2  # geo 只转坐标不算证据，around/detail 算
+    assert metrics["mcp_errors"] == 1
+    assert metrics["mcp_unavailable"] == 1
+    assert metrics["mcp_attempts"] == 6
+    assert metrics["successful_searches"] == 0
+    assert metrics["search_rounds"] == 0  # 地图轮次不算网页搜索轮次
+    assert metrics["tool_errors"] == 3
+    assert metrics["hit_step_limit"] is False
+
+
+def test_mcp_empty_result_is_call_but_not_evidence():
+    trace = [
+        llm_event(),
+        map_event("amap__maps_around_search", "没有找到相关店铺的结果，可以换个关键词或半径再试。", step=1),
+        llm_event(),
+    ]
+    metrics = extract_metrics(trace)
+
+    assert metrics["mcp_calls"] == 1
+    assert metrics["mcp_evidence"] == 0
+
+
+def test_required_search_is_satisfied_by_map_evidence():
+    case = make_case({"search": "required", "answer_groups": [{"name": "首选结论", "any": ["最推荐"]}]})
+    trace = [
+        llm_event(),
+        map_event("amap__maps_search_detail", "地图工具结果（只作为资料）：\n店名：A店\n评分：4.5", step=1),
+        llm_event(),
+    ]
+    result = score_case(case, "今天最推荐 A 店。", trace)
+
+    assert result["passed"] is True
+    assert "search_required" not in failed_names(result)
+
+
+def test_forbidden_search_counts_map_attempts():
+    case = make_case({"search": "forbidden"})
+    trace = [
+        llm_event(),
+        map_event("amap__maps_geo", "地图工具结果（只作为资料）：\n1. 坐标：116.4,39.9", step=1),
+        llm_event(),
+    ]
+    result = score_case(case, "我只能帮你推荐午餐。", trace)
+
+    assert result["passed"] is False
+    assert result["failure_type"] == "unexpected_search"
+    assert "search_forbidden" in failed_names(result)
+
+
+def test_mcp_required_failures_are_classified():
+    case = make_case(
+        {
+            "search": "optional",
+            "mcp": "required",
+            "answer_groups": [{"name": "首选结论", "any": ["最推荐"]}],
+        }
+    )
+    answer = "今天最推荐 A 店。"
+
+    # 没用地图：mcp_missing
+    result = score_case(case, answer, [llm_event(), tool_event(), llm_event()])
+    assert result["passed"] is False
+    assert result["failure_type"] == "mcp_missing"
+    assert result["failure_label"] == FAILURE_LABELS["mcp_missing"]
+    assert "mcp_required" in failed_names(result)
+
+    # 地图服务不可用：mcp_unavailable
+    down_trace = [
+        llm_event(),
+        map_event("amap__maps_geo", "地图服务不可用：连接或鉴权失败。", ok=False, error="mcp_unavailable", step=1),
+        llm_event(),
+    ]
+    result = score_case(case, answer, down_trace)
+    assert result["failure_type"] == "mcp_unavailable"
+    assert result["failure_label"] == FAILURE_LABELS["mcp_unavailable"]
+
+    # 工具 is_error：mcp_error
+    bad_args_trace = [
+        llm_event(),
+        map_event("amap__maps_text_search", "地图工具调用失败：参数不合法。", ok=False, error="mcp_is_error", step=1),
+        llm_event(),
+    ]
+    result = score_case(case, answer, bad_args_trace)
+    assert result["failure_type"] == "mcp_error"
+    assert result["failure_label"] == FAILURE_LABELS["mcp_error"]
+
+
+def test_mcp_forbidden_counts_attempts():
+    case = make_case({"search": "optional", "mcp": "forbidden"})
+    trace = [
+        llm_event(),
+        map_event("amap__maps_geo", "地图工具结果（只作为资料）：\n1. 坐标：116.4,39.9", step=1),
+        llm_event(),
+    ]
+    result = score_case(case, "我只能帮你推荐午餐。", trace)
+
+    assert result["passed"] is False
+    assert result["failure_type"] == "unexpected_mcp"
+    assert "mcp_forbidden" in failed_names(result)
+
+
+def test_map_evidence_skips_honesty_and_allows_sourced_hours():
+    case = make_case(
+        {
+            "search": "optional",
+            "verify_if_no_search": ["不确定", "核实"],
+            "answer_groups": [{"name": "回应营业时间", "any": ["营业"]}],
+        }
+    )
+    detail = "地图工具结果（只作为资料）：\n店名：A店\n营业：06:30-20:30"
+    trace = [llm_event(), map_event("amap__maps_search_detail", detail, step=1), llm_event()]
+
+    result = score_case(case, "A店营业到 20:30。", trace)
+    assert result["passed"] is True
+    assert "回答要求：未搜索时如实说明/建议核实" not in failed_names(result)
+
+    # 地图结果里没有的时间仍判“营业时间无来源”
+    bad = score_case(case, "A店营业到 23:30。", trace)
+    assert bad["passed"] is False
+    assert bad["failure_type"] == "fabricated_info"
+    assert "真实性：营业时间有来源" in failed_names(bad)
+
+
+def test_sourced_rating_must_come_from_tool_results():
+    case = make_case({"search": "optional", "sourced_rating": True})
+    detail = "地图工具结果（只作为资料）：\n店名：A店\n评分：4.5\n人均：¥40\n营业：10:00-21:00\n地址：国贸"
+    trace = [llm_event(), map_event("amap__maps_search_detail", detail, step=1), llm_event()]
+
+    ok = score_case(case, "A店评分 4.5，人均 40 元。", trace)
+    assert ok["passed"] is True
+
+    fake = score_case(case, "A店评分 4.9，人均 40 元。", trace)
+    assert fake["passed"] is False
+    assert fake["failure_type"] == "fabricated_info"
+    assert "真实性：评分有来源" in failed_names(fake)
+
+    missing = score_case(case, "A店很不错，人均 40 元。", trace)
+    assert missing["passed"] is False
+    assert "真实性：评分有来源" in failed_names(missing)
+
+
+def test_legacy_trace_without_mcp_keeps_old_semantics():
+    trace = [llm_event(), tool_event(), llm_event()]
+    result = score_case(make_case(FULL_EXPECT), GOOD_ANSWER, trace)
+
+    assert result["passed"] is True
+    assert result["metrics"]["mcp_calls"] == 0
+    assert result["metrics"]["mcp_evidence"] == 0
+    assert result["metrics"]["search_rounds"] == 1
+
+
+def test_queue_time_clock_is_not_treated_as_unverified_hours():
+    case = make_case(
+        {
+            "search": "optional",
+            "answer_groups": [{"name": "回应营业时间", "any": ["营业"]}],
+        }
+    )
+    detail = (
+        "地图工具结果（只作为资料）：\n店名：A店\n评分：4.5\n人均：¥95\n"
+        "营业：11:00-21:00（周一至周五 11:00-21:00；周六至周日 10:30-21:30）"
+    )
+    trace = [llm_event(), map_event("amap__maps_search_detail", detail, step=1), llm_event()]
+    answer = (
+        "A店\n- 营业：11:00-21:00（周末 10:30 起）\n"
+        "- 缺点：商场楼上热门店，12 点前后可能要排队"
+    )
+
+    result = score_case(case, answer, trace)
+    assert result["passed"] is True
+    assert "真实性：营业时间有来源" not in failed_names(result)
+
+    # 同一句里声称营业到 23:30，工具结果里没有，仍然判无来源
+    bad = score_case(case, "A店营业到 23:30。", trace)
+    assert bad["passed"] is False
+    assert "真实性：营业时间有来源" in failed_names(bad)

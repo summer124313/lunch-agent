@@ -279,7 +279,7 @@ def test_reminders_and_prompt_mention_map_tools():
         "amap__maps_text_search",
         "citylimit",
         "经度在前",
-        "地图工具整次对话最多 5 次",
+        "地图工具整次对话最多 7 次",
         "暂无评分",
     ):
         assert text in prompt, text
