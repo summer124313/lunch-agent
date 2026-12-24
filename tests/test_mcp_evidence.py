@@ -202,6 +202,30 @@ def test_detail_hours_are_valid_source_after_verified(monkeypatch):
     assert not _reminded(out["calls"], agent.HOURS_FIRST_REMINDER)
 
 
+def test_empty_map_result_is_not_evidence(monkeypatch):
+    """地图查了但空结果（“没有找到……”）：占预算，但不算已查证，仍要提醒补查。"""
+    toolbox = FakeToolbox(mcp_client.EMPTY_POI_HINT)
+    out = _run(
+        monkeypatch,
+        [
+            _call("amap__maps_around_search", {"location": "116.41,39.90", "keywords": "餐厅"}),
+            _final(FABRICATED),
+            _final(FABRICATED),
+        ],
+        toolbox,
+    )
+
+    assert out["answer"] == agent.UNVERIFIED_HINT
+    assert len(toolbox.calls) == 1
+    assert out["calls"][2]["messages"][-1] == {
+        "role": "user",
+        "content": agent.SEARCH_FIRST_REMINDER,
+    }
+    tool_events = [e for e in out["trace"] if e["type"] == "tool"]
+    assert tool_events[0]["ok"] is True
+    assert tool_events[0]["result"] == mcp_client.EMPTY_POI_HINT
+
+
 def test_wrapup_keeps_recommendation_when_map_evidence_exists(monkeypatch):
     """max_steps=1：地图已查到证据，收尾阶段给推荐不该被当成“凭空编造”。"""
     toolbox = FakeToolbox(OK_TEXT)

@@ -12,7 +12,11 @@ from typing import Any
 import requests
 from dotenv import load_dotenv
 
-from mcp_client import MCP_FAILURE_PREFIX, MCP_UNAVAILABLE_PREFIX
+from mcp_client import (
+    EMPTY_RESULT_HINTS,
+    MCP_FAILURE_PREFIX,
+    MCP_UNAVAILABLE_PREFIX,
+)
 from tools import SEARCH_TOOL, SEARCH_UNAVAILABLE_PREFIX, web_search
 
 load_dotenv(Path(__file__).with_name(".env"))
@@ -822,7 +826,12 @@ def run_agent(
                         )
                     else:
                         mcp_calls_done += 1
-                        if name[len(MCP_TOOL_PREFIX):] in MCP_EVIDENCE_TOOLS:
+                        # 空结果（“没有找到……”）也算一次调用，但不提供任何店铺证据，
+                        # 不能拿来当“已查证”，否则模型拿空结果也能直接推荐
+                        if (
+                            name[len(MCP_TOOL_PREFIX):] in MCP_EVIDENCE_TOOLS
+                            and result not in EMPTY_RESULT_HINTS
+                        ):
                             map_evidence += 1
                         trace.append(
                             _tool_event(step, name, started, query=query, result=result)

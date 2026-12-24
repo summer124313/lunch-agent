@@ -81,6 +81,8 @@ MCP_UNAVAILABLE_PREFIX = "地图服务不可用："   # 协议/连接/鉴权/业
 EMPTY_POI_HINT = "没有找到相关店铺的结果，可以换个关键词或半径再试。"
 EMPTY_DETAIL_HINT = "没有找到这家店的详情，可以换一个 POI ID，或先用 amap__maps_text_search 找店。"
 EMPTY_GEO_HINT = "没有找到该地址的坐标，可以换一个更具体的地址再试。"
+# 三种“查了但没查到”的返回：占调用预算，但不算“已查证”（不能拿空结果当证据推荐店铺）
+EMPTY_RESULT_HINTS = frozenset({EMPTY_POI_HINT, EMPTY_DETAIL_HINT, EMPTY_GEO_HINT})
 TRUNCATED_SUFFIX = "\n……（结果过长已截断）"
 NO_VALUE = "暂无"
 
