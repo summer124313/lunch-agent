@@ -263,20 +263,28 @@ def test_empty_answer_never_passes():
 def test_frozen_eval_set_is_valid():
     version, cases = load_eval_set()
 
-    assert version == 8
+    assert version == 9
     assert validate_cases(cases) == []
     assert 15 <= len(cases) <= 25
-    assert len(cases) == 22
+    assert len(cases) == 23
     assert len({case["id"] for case in cases}) == len(cases)
     assert CASES_PATH.exists()
-    for old_version in range(1, 8):
+    for old_version in range(1, 9):
         assert CASES_PATH.with_name(f"cases_v{old_version}.json").exists()
     # v8 只在 v7 末尾追加 3 条地图考卷，前 19 条一字不改
     old_version, old_cases = load_eval_set(CASES_PATH.with_name("cases_v7.json"))
     assert old_version == 7
     assert len(old_cases) == 19
     assert cases[: len(old_cases)] == old_cases
+    # v9 只在 v8 末尾追加 1 条真实差评回归（位置约束），前 22 条一字不改
+    v8_version, v8_cases = load_eval_set(CASES_PATH.with_name("cases_v8.json"))
+    assert v8_version == 8
+    assert len(v8_cases) == 22
+    assert cases[: len(v8_cases)] == v8_cases
     by_id = {case["id"]: case for case in cases}
+    assert by_id["fb_chengdu_hotpot_near"]["category"] == "位置约束"
+    assert by_id["fb_chengdu_hotpot_near"]["area"] == "春熙路"
+    assert by_id["fb_chengdu_hotpot_near"]["expect"]["search"] == "required"
     assert by_id["mcp_ok"]["expect"]["mcp"] == "required"
     assert by_id["mcp_ok"]["expect"]["sourced_rating"] is True
     assert by_id["mcp_down"]["mcp_mode"] == "unavailable"
