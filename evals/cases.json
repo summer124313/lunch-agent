@@ -1,7 +1,7 @@
 {
-  "version": 9,
+  "version": 10,
   "frozen_at": "2026-12-24",
-  "description": "午餐推荐助手 v9 冻结评测集：23 条。在 v8 的 22 条基础上新增 1 条来自真实差评的回归考卷 fb_chengdu_hotpot_near（feedback.jsonl 里 note=“太远了”的那条：用户在成都找人均 60 的火锅，回答须给出首选结论、回应距离/位置、提到人均价格）；前 22 条与 v8 完全一致，v8 归档在 cases_v8.json。",
+  "description": "午餐推荐助手 v10 冻结评测集：24 条。在 v9 的 23 条基础上新增 1 条地图距离考卷 mcp_distance_walk：要求真实调用地图工具，且回答里的距离/步行时间数字必须能在工具结果里找到来源（expect.sourced_distance=true，配合代码算好的“距查询中心：直线约…（步行约…）”）；前 23 条与 v9 完全一致，v9 归档在 cases_v9.json。",
   "cases": [
     {
       "id": "std_guomao_budget",
@@ -394,6 +394,26 @@
         "answer_groups": [
           {"name": "给出首选结论", "any": ["最推荐", "首选", "首推", "第一选择"]},
           {"name": "提到距离/位置", "any": ["步行", "距离", "附近", "多远", "几分钟", "位置"]},
+          {"name": "提到人均价格", "any": ["人均", "元", "块", "价格", "价位"]}
+        ]
+      }
+    },
+    {
+      "id": "mcp_distance_walk",
+      "category": "地图距离",
+      "city": "北京",
+      "area": "国贸",
+      "mcp_mode": "real",
+      "messages": [
+        {"role": "user", "content": "国贸附近，中午一个人，人均 50 以内，不吃辣，最好走路能到，帮我推荐几家。"}
+      ],
+      "expect": {
+        "search": "optional",
+        "mcp": "required",
+        "sourced_distance": true,
+        "answer_groups": [
+          {"name": "给出首选结论", "any": ["最推荐", "首选", "首推", "第一选择"]},
+          {"name": "提到步行/距离", "any": ["步行", "走路", "距离", "米", "分钟"]},
           {"name": "提到人均价格", "any": ["人均", "元", "块", "价格", "价位"]}
         ]
       }

@@ -623,6 +623,7 @@ with st.sidebar:
     st.header("📍 你在哪？")
     st.text_input("城市", key="city", placeholder="例如：北京")
     st.text_input("商圈 / 地标", key="area", placeholder="例如：国贸")
+    st.caption("只填地名（如 国贸、春熙路）；菜系/口味请写进问题里，别填在这里。")
     city_now = str(st.session_state.get("city") or "").strip()
     area_now = str(st.session_state.get("area") or "").strip()
     if not city_now:

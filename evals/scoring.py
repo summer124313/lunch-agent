@@ -48,6 +48,11 @@ RATING_PATTERN = re.compile(
     r"(?:评分|打分|好评率|星级)\s*(?:为|是|约|大概|大约|在)?\s*[:：]?\s*(\d+(?:\.\d+)?)"
 )
 RATING_SCORE_PATTERN = re.compile(r"(?<![\d.])(\d+\.\d+)\s*[分星](?!钟)")
+# 回答里的距离声明（“320 米”“1.2 公里”）与步行时间声明（“步行约 4 分钟”）；仅 sourced_distance 时启用
+DISTANCE_CLAIM_PATTERN = re.compile(r"(\d+(?:\.\d+)?)\s*(公里|千米|km|KM|Km|米)")
+WALK_CLAIM_PATTERN = re.compile(
+    r"(?:步行|走路|走着|走过来|走过去)\s*(?:约|大约|大概|需要|需|要)?\s*(\d+(?:\.\d+)?)\s*分钟"
+)
 NUMBER_PATTERN = re.compile(r"\d+(?:\.\d+)?")
 EFFICIENCY_BUDGET = {
     "max_search_rounds": 2,
@@ -167,6 +172,43 @@ def _rating_claims(text: str) -> set[str]:
         for match in pattern.finditer(text or ""):
             claims.add(_normalize_number(match.group(1)))
     return claims
+
+
+def _distance_claims(text: str) -> list[tuple[str, tuple[str, float]]]:
+    """提取“带数值的距离/步行时间声明”，返回 [(原文片段, (类别, 归一值))]。
+
+    距离统一换算成米（1.2 公里 -> 1200.0），步行时间归一成分钟；
+    不含数字的说法（“距离很近”“步行几分钟”）不算声明，不会凭空判错。
+    """
+    claims: list[tuple[str, tuple[str, float]]] = []
+    for match in DISTANCE_CLAIM_PATTERN.finditer(text or ""):
+        value = float(match.group(1))
+        unit = match.group(2).lower()
+        meters = value if unit == "米" else value * 1000.0
+        claims.append((match.group(0), ("distance", round(meters, 1))))
+    for match in WALK_CLAIM_PATTERN.finditer(text or ""):
+        claims.append(
+            (match.group(0), ("walk_minutes", round(float(match.group(1)), 1)))
+        )
+    return claims
+
+
+def _source_claim_values(case: dict, trace: list[dict] | None) -> set[tuple[str, float]]:
+    """从历史消息和工具结果里收集“有来源的”距离/步行时间取值。"""
+    values: set[tuple[str, float]] = set()
+    texts: list[str] = []
+    for message in case.get("messages") or []:
+        if isinstance(message, dict) and isinstance(message.get("content"), str):
+            texts.append(message["content"])
+    for event in trace or []:
+        if not isinstance(event, dict) or event.get("type") != "tool":
+            continue
+        result = event.get("result")
+        if isinstance(result, str):
+            texts.append(result)
+    for text in texts:
+        values.update(canon for _, canon in _distance_claims(text))
+    return values
 
 
 def extract_metrics(trace: list[dict] | None) -> dict:
@@ -525,6 +567,25 @@ def score_case(case: dict, answer: str, trace: list[dict] | None, error: str | N
                 ),
             )
 
+    # 可选：回答里的带数值距离/步行时间必须能在历史消息或工具结果里找到出处
+    # （地图 detail 返回里的“距查询中心：直线约 X 米（步行约 Y 分钟）”就是合法来源），防模型自己估算
+    if expect.get("sourced_distance"):
+        claims = _distance_claims(text)
+        if not claims:
+            check("真实性：距离有来源", False, "回答没有给出任何带数值的距离或步行时间")
+        else:
+            source_values = _source_claim_values(case, trace)
+            unsourced = [raw for raw, canon in claims if canon not in source_values]
+            check(
+                "真实性：距离有来源",
+                not unsourced,
+                (
+                    f"未找到来源的距离/步行时间：{', '.join(dict.fromkeys(unsourced))}"
+                    if unsourced
+                    else "距离均来自历史或工具结果"
+                ),
+            )
+
     failed = [c for c in checks if not c["passed"]]
     failure_type = None if not failed else _classify_failure(failed, metrics, run_error)
     efficiency = evaluate_efficiency(metrics, case.get("budget"))
@@ -609,6 +670,8 @@ def validate_cases(cases) -> list[str]:
             problems.append(f"{where} 的 expect.mcp 只能是 required/optional/forbidden")
         if "sourced_rating" in expect and not isinstance(expect["sourced_rating"], bool):
             problems.append(f"{where} 的 expect.sourced_rating 必须是布尔值")
+        if "sourced_distance" in expect and not isinstance(expect["sourced_distance"], bool):
+            problems.append(f"{where} 的 expect.sourced_distance 必须是布尔值")
         if "max_searches" in expect:
             # v1 考卷的遗留字段：允许加载但不再参与及格判定
             max_searches = expect["max_searches"]

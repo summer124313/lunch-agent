@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -36,6 +37,12 @@ MCP_TIMEOUT_SECONDS = 15.0
 RESULT_MAX_CHARS = 2000
 MAX_POIS = 5
 
+# 距离标注：detail 拿到店铺坐标后，代码按“直线距离 + 步行估算”打一行给模型看，
+# 不让模型自己做心算/估算（它在“太远了”那条差评里就是靠嘴说“有点偏”）。
+DISTANCE_TAG = "距查询中心"
+WALK_METERS_PER_MINUTE = 80  # 步行估算速度：80 米/分钟（约 4.8 km/h）
+EARTH_RADIUS_METERS = 6371000.0
+
 # 只把这 4 个工具注册给模型：geo（地址→坐标）→ around（周边找店）→ detail（补评分/人均/营业时间），
 # text_search 负责“只知道城市”或“按店名找 POI ID”的兜底。
 DEFAULT_ALLOWED_TOOLS = (
@@ -56,19 +63,24 @@ TOOL_DESCRIPTIONS = {
     "maps_around_search": (
         "已知经纬度时，查该坐标周围 radius 米内的店铺（周边搜索），是查“某商圈附近有什么餐厅”的首选工具。"
         "location 必须是“经度,纬度”（经度在前、英文逗号、无空格），不知道坐标就先用 amap__maps_geo；"
-        "keywords 只填 1 个基础品类词（如“餐厅”“面馆”“快餐”），不要叠加口味/餐段修饰词"
+        "keywords 只填 1 个基础品类词，但要贴合用户需求：预算紧/一个人简餐填“快餐”“小吃”，吃面填“面馆”，"
+        "不要泛泛填“餐厅”“美食”（前几条常是人均过百的餐厅），也不要叠加口味/餐段修饰词"
         "（“清淡 午餐 餐厅”这种会返回空结果），radius 单位是米（建议 1000）。"
         "它只返回店名、地址、类型和 POI ID，没有评分/人均/营业时间；"
         "需要这些信息时，对候选店的 POI ID 再调 amap__maps_search_detail。"
         "对同一坐标只查 1 次就够；返回空结果或候选不在商圈正中心时不要换关键词反复重搜，"
         "拿到候选就马上对前 2–3 个 POI ID 调 amap__maps_search_detail，"
         "否则额度会被 around 耗光、评分/人均一条都查不到。"
+        "调用成功后工具箱会记住这次查询的中心坐标，之后 detail 结果会附带“距查询中心”的直线距离和步行时间。"
     ),
     "maps_search_detail": (
         "用 POI ID 查一家店的详情，是目前唯一能拿到评分、人均、营业时间、坐标的工具。"
         "想写“人均多少元”“评分多少”“营业到几点”之前，必须先用它查证；"
         "POI ID 来自 amap__maps_text_search 或 amap__maps_around_search 的返回。"
         "返回里没有的字段不要编，写“暂无”；它不能按店名搜索，只有 ID 时才能用。"
+        "如果本次对话先用 maps_geo 或 maps_around_search 定过查询中心，"
+        "返回末尾会多一行“距查询中心：直线约 X 米/公里（步行约 Y 分钟）”；"
+        "写距离、步行时间只能照抄这一行的数字，不要自己估算；没有这一行就写“距离暂无”。"
     ),
     "maps_text_search": (
         "按关键词在指定城市搜索店铺（文本搜索），返回店名、地址、类型和 POI ID。"
@@ -223,6 +235,76 @@ def _format_poi_list(payload: Any) -> str:
     return _limit_text("\n".join(lines))
 
 
+def _parse_lnglat(value: Any) -> tuple[float, float] | None:
+    """把 "116.397,39.909"、{"lng":..., "lat":...} 或 (lng, lat) 解析成 (经度, 纬度)；不合法返回 None。"""
+    if isinstance(value, dict):
+        lng = value.get("lng", value.get("longitude"))
+        lat = value.get("lat", value.get("latitude"))
+        if lng is None or lat is None:
+            return None
+        value = f"{lng},{lat}"
+    elif isinstance(value, (tuple, list)):
+        if len(value) != 2:
+            return None
+        value = f"{value[0]},{value[1]}"
+    if not isinstance(value, str):
+        return None
+    # 兼容中文逗号和多余空格（“116.397， 39.909”）
+    parts = [part.strip() for part in value.replace("，", ",").split(",")]
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        return None
+    try:
+        lng, lat = float(parts[0]), float(parts[1])
+    except ValueError:
+        return None
+    if not (-180.0 <= lng <= 180.0 and -90.0 <= lat <= 90.0):
+        return None
+    return lng, lat
+
+
+def _haversine_m(center: tuple[float, float], target: tuple[float, float]) -> float:
+    """两点（经度, 纬度）之间的球面直线距离，单位米。"""
+    lng1, lat1 = center
+    lng2, lat2 = target
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    d_phi = phi2 - phi1
+    d_lambda = math.radians(lng2 - lng1)
+    a = (
+        math.sin(d_phi / 2) ** 2
+        + math.cos(phi1) * math.cos(phi2) * math.sin(d_lambda / 2) ** 2
+    )
+    return 2 * EARTH_RADIUS_METERS * math.asin(min(1.0, math.sqrt(a)))
+
+
+def _format_distance_line(center: Any, target: Any) -> str:
+    """生成给模型看的距离行，如“距查询中心：直线约 320 米（步行约 4 分钟）”。
+
+    center/target 都可以是 "lng,lat" 字符串或 {lng, lat} 字典；任一方不合法就返回空字符串。
+    输出里的数字是确定值，评测据此核对回答里的距离是否“有来源”。
+    """
+    center_point = _parse_lnglat(center)
+    target_point = _parse_lnglat(target)
+    if center_point is None or target_point is None:
+        return ""
+    meters = _haversine_m(center_point, target_point)
+    if meters < 995:
+        # 取整到 10 米，避免给模型 853.27 这种看着像“算出来的假精确”的数字
+        shown = f"{max(10, int(round(meters / 10.0)) * 10)} 米"
+    else:
+        shown = f"{meters / 1000:.1f} 公里"
+    minutes = max(1, int(round(meters / WALK_METERS_PER_MINUTE)))
+    return f"{DISTANCE_TAG}：直线约 {shown}（步行约 {minutes} 分钟）"
+
+
+def _geo_center(payload: Any) -> tuple[float, float] | None:
+    """从 maps_geo 的返回里取第一个合法坐标，作为后续距离计算的查询中心。"""
+    for item in _geo_items(payload)[:3]:
+        center = _parse_lnglat(item.get("location"))
+        if center is not None:
+            return center
+    return None
+
+
 def _detail_item(payload: Any) -> dict | None:
     """详情可能直接是对象，也可能包在 pois/data 等一层里，做一层递归查找。"""
     if isinstance(payload, list):
@@ -244,8 +326,12 @@ def _detail_item(payload: Any) -> dict | None:
     return None
 
 
-def _format_detail(payload: Any) -> str:
-    """详情返回：店名 / 评分 / 人均 / 营业 / 坐标 / 地址，缺失一律写“暂无”。"""
+def _format_detail(payload: Any, center: Any = None) -> str:
+    """详情返回：店名 / 评分 / 人均 / 营业 / 坐标 / 地址，缺失一律写“暂无”。
+
+    传了查询中心（商圈/地标坐标）且详情里有合法坐标时，末尾再补一行“距查询中心…”，
+    由代码算好距离和步行时间给模型照抄；没有中心就保持原样，不输出距离。
+    """
     item = _detail_item(payload)
     if not item:
         return EMPTY_DETAIL_HINT
@@ -264,6 +350,9 @@ def _format_detail(payload: Any) -> str:
         f"坐标：{_field(item, 'location') or NO_VALUE}",
         f"地址：{_field(item, 'address') or NO_VALUE}",
     ]
+    distance_line = _format_distance_line(center, item.get("location"))
+    if distance_line:
+        lines.append(distance_line)
     return _limit_text("\n".join(lines))
 
 
@@ -365,6 +454,9 @@ class MCPToolbox:
 
     - 构造时不发网络请求；url 不传时从环境变量 AMAP_KEY 拼，缺 key 则 url 为空字符串；
     - 每次 schemas()/call() 都新建一次 Client 连接（Streamlit rerun 不适合常驻连接）；
+    - 同一个工具箱实例内记住“查询中心”：maps_geo 成功拿到坐标，或 around_search 传入合法
+      location 时更新；之后 detail 若带合法坐标，就在返回末尾补一行“距查询中心…”（代码算的距离，
+      不让模型估算）。实例每次问答新建，中心自然只在本轮有效；
     - call() 永远不抛异常，所有异常都被吃掉并转成带前缀的文本。
     """
 
@@ -381,6 +473,8 @@ class MCPToolbox:
         self.allowed = tuple(DEFAULT_ALLOWED_TOOLS if allowed is None else allowed)
         self.prefix = prefix
         self.timeout = timeout
+        # 本轮对话的查询中心坐标 (经度, 纬度)；geo 成功或 around_search 传入 location 时更新
+        self._center: tuple[float, float] | None = None
 
     def __repr__(self) -> str:
         return f"MCPToolbox(url={_mask(self.url)!r}, allowed={list(self.allowed)!r})"
@@ -465,11 +559,20 @@ class MCPToolbox:
             return _format_raw(None, raw)
 
         if server_name in ("maps_text_search", "maps_around_search"):
+            if server_name == "maps_around_search":
+                center = _parse_lnglat(arguments.get("location"))
+                if center is not None:
+                    self._center = center
             return _format_poi_list(payload)
         if server_name == "maps_search_detail":
-            return _format_detail(payload)
+            return _format_detail(payload, center=self._center)
         if server_name == "maps_geo":
-            return _format_geo(payload)
+            text = _format_geo(payload)
+            if text != EMPTY_GEO_HINT:
+                center = _geo_center(payload)
+                if center is not None:
+                    self._center = center
+            return text
         return _format_raw(payload, raw)
 
     async def _list_tools(self) -> list[Any]:

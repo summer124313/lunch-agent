@@ -132,6 +132,13 @@ def test_toolbox_creation_failure_degrades_to_web_only(monkeypatch):
     assert captions == ["🔎 本次查询：`国贸 午饭`"]
 
 
+def test_sidebar_hints_that_area_is_a_place_not_a_cuisine(monkeypatch):
+    app, _calls = _make_app(monkeypatch, lambda m, c, a: ("推荐 A 店。", [_llm_event()]))
+
+    captions = [item.value for item in app.caption]
+    assert any("只填地名" in text and "菜系/口味" in text for text in captions)
+
+
 def test_summarize_trace_separates_web_searches_and_map_calls():
     trace = [
         _llm_event(),

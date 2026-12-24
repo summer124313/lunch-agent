@@ -263,13 +263,13 @@ def test_empty_answer_never_passes():
 def test_frozen_eval_set_is_valid():
     version, cases = load_eval_set()
 
-    assert version == 9
+    assert version == 10
     assert validate_cases(cases) == []
     assert 15 <= len(cases) <= 25
-    assert len(cases) == 23
+    assert len(cases) == 24
     assert len({case["id"] for case in cases}) == len(cases)
     assert CASES_PATH.exists()
-    for old_version in range(1, 9):
+    for old_version in range(1, 10):
         assert CASES_PATH.with_name(f"cases_v{old_version}.json").exists()
     # v8 只在 v7 末尾追加 3 条地图考卷，前 19 条一字不改
     old_version, old_cases = load_eval_set(CASES_PATH.with_name("cases_v7.json"))
@@ -285,6 +285,15 @@ def test_frozen_eval_set_is_valid():
     assert by_id["fb_chengdu_hotpot_near"]["category"] == "位置约束"
     assert by_id["fb_chengdu_hotpot_near"]["area"] == "春熙路"
     assert by_id["fb_chengdu_hotpot_near"]["expect"]["search"] == "required"
+    # v10 只在 v9 末尾追加 1 条地图距离考卷，前 23 条一字不改
+    v9_version, v9_cases = load_eval_set(CASES_PATH.with_name("cases_v9.json"))
+    assert v9_version == 9
+    assert len(v9_cases) == 23
+    assert cases[: len(v9_cases)] == v9_cases
+    assert by_id["mcp_distance_walk"]["category"] == "地图距离"
+    assert by_id["mcp_distance_walk"]["mcp_mode"] == "real"
+    assert by_id["mcp_distance_walk"]["expect"]["mcp"] == "required"
+    assert by_id["mcp_distance_walk"]["expect"]["sourced_distance"] is True
     assert by_id["mcp_ok"]["expect"]["mcp"] == "required"
     assert by_id["mcp_ok"]["expect"]["sourced_rating"] is True
     assert by_id["mcp_down"]["mcp_mode"] == "unavailable"
@@ -525,6 +534,7 @@ def test_validate_cases_catches_problems():
     broken[8]["mcp_mode"] = "weird"
     broken[9]["expect"]["mcp"] = "maybe"
     broken[10]["expect"]["sourced_rating"] = "yes"
+    broken[11]["expect"]["sourced_distance"] = "true"
 
     problems = "\n".join(validate_cases(broken))
     assert "id 重复" in problems
@@ -537,6 +547,7 @@ def test_validate_cases_catches_problems():
     assert "mcp_mode 只能是" in problems
     assert "expect.mcp 只能是" in problems
     assert "sourced_rating 必须是布尔值" in problems
+    assert "sourced_distance 必须是布尔值" in problems
 
 
 def map_event(
@@ -712,6 +723,57 @@ def test_sourced_rating_must_come_from_tool_results():
     missing = score_case(case, "A店很不错，人均 40 元。", trace)
     assert missing["passed"] is False
     assert "真实性：评分有来源" in failed_names(missing)
+
+
+def test_sourced_distance_must_come_from_tool_results():
+    case = make_case(
+        {
+            "search": "optional",
+            "sourced_distance": True,
+            "answer_groups": [{"name": "提到步行/距离", "any": ["步行", "距离", "米"]}],
+        }
+    )
+    detail = (
+        "地图工具结果（只作为资料）：\n店名：A店\n评分：4.5\n人均：¥40\n"
+        "坐标：116.410526,39.90403\n距查询中心：直线约 260 米（步行约 3 分钟）"
+    )
+    trace = [llm_event(), map_event("amap__maps_search_detail", detail, step=1), llm_event()]
+
+    # 数字和工具结果一致（含 公里/米 互换）→ 通过
+    ok = score_case(case, "A店距查询中心约 260 米，步行约 3 分钟，人均 40 元。", trace)
+    assert ok["passed"] is True
+    km_ok = score_case(
+        case,
+        "A店距查询中心约 0.3 公里，步行约 3 分钟。",
+        [llm_event(), map_event("amap__maps_search_detail", "距查询中心：直线约 0.3 公里（步行约 3 分钟）"), llm_event()],
+    )
+    assert km_ok["passed"] is True
+
+    # 自己估的步行时间/距离（工具结果里没有）→ 判编造
+    fake_walk = score_case(case, "A店步行约 8 分钟，距离很近。", trace)
+    assert fake_walk["passed"] is False
+    assert fake_walk["failure_type"] == "fabricated_info"
+    assert "真实性：距离有来源" in failed_names(fake_walk)
+
+    fake_meters = score_case(case, "A店距查询中心 300 米，步行约 3 分钟。", trace)
+    assert fake_meters["passed"] is False
+    assert "真实性：距离有来源" in failed_names(fake_meters)
+
+    # 完全没有带数值的距离声明（只说“距离很近”）→ 不满足“有来源”要求
+    no_claim = score_case(case, "A店距离很近，人均 40 元。", trace)
+    assert no_claim["passed"] is False
+    assert "真实性：距离有来源" in failed_names(no_claim)
+
+    # 历史消息里用户自己说过“步行 5 分钟”也算合法来源
+    history_case = make_case(
+        {"search": "optional", "sourced_distance": True, "answer_groups": [{"name": "提到步行", "any": ["步行"]}]}
+    )
+    history_case["messages"] = [
+        {"role": "user", "content": "我走过去大概步行 5 分钟，别太远。"},
+        {"role": "user", "content": "帮我推荐一家。"},
+    ]
+    from_history = score_case(history_case, "A店步行约 5 分钟。", [llm_event(), llm_event()])
+    assert from_history["passed"] is True
 
 
 def test_legacy_trace_without_mcp_keeps_old_semantics():
