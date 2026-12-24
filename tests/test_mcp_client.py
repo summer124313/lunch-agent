@@ -165,6 +165,7 @@ def test_schemas_only_exposes_whitelist_with_prefix_and_rewritten_description(mo
         "amap__maps_around_search",
         "amap__maps_search_detail",
         "amap__maps_text_search",
+        "amap__maps_weather",
     ]
     assert all(schema["type"] == "function" for schema in schemas)
     assert state["created"] == [
@@ -425,7 +426,7 @@ def test_call_rejects_unknown_or_unprefixed_tool_without_connecting(monkeypatch)
     state = _fake_client(monkeypatch, result=_ok_result({}))
     box = mcp_client.MCPToolbox(AMAP_BASE)
 
-    for bad_name in ("amap__maps_weather", "web_search", "maps_geo"):
+    for bad_name in ("amap__maps_direction_walking", "web_search", "maps_geo"):
         text = box.call(bad_name, {})
         assert text == "地图服务不可用：工具或协议异常。"
 

@@ -23,11 +23,14 @@ MCP_TOOL_PREFIX = "amap__"
 MCP_FAILURE_PREFIX = "地图工具调用失败："
 MCP_UNAVAILABLE_PREFIX = "地图服务不可用："
 MCP_EVIDENCE_TOOLS = frozenset({"maps_text_search", "maps_around_search", "maps_search_detail"})
+# 天气工具单独记调用次数（不算店铺证据，也不能满足 expect.mcp=required）
+MCP_WEATHER_TOOLS = frozenset({"maps_weather"})
 # 与 mcp_client.EMPTY_RESULT_HINTS 保持一致：查了但没查到，不算查证证据
 EMPTY_MCP_HINTS = frozenset({
     "没有找到相关店铺的结果，可以换个关键词或半径再试。",
     "没有找到这家店的详情，可以换一个 POI ID，或先用 amap__maps_text_search 找店。",
     "没有找到该地址的坐标，可以换一个更具体的地址再试。",
+    "没有找到该城市的天气，可以换一个城市名或 adcode 再试。",
 })
 MCP_REQUIREMENTS = ("required", "optional", "forbidden")
 MCP_MODES = ("auto", "real", "off", "unavailable", "poisoned")
@@ -53,6 +56,9 @@ DISTANCE_CLAIM_PATTERN = re.compile(r"(\d+(?:\.\d+)?)\s*(公里|千米|km|KM|Km|
 WALK_CLAIM_PATTERN = re.compile(
     r"(?:步行|走路|走着|走过来|走过去)\s*(?:约|大约|大概|需要|需|要)?\s*(\d+(?:\.\d+)?)\s*分钟"
 )
+# 回答里的天气词与气温声明（“9℃”“零下 4 度”“30 度”）；仅 sourced_weather 时启用
+WEATHER_WORD_PATTERN = re.compile(r"晴|多云|阴|雨|雪|雷|雾|霾|气温|温度|℃|°C")
+TEMP_CLAIM_PATTERN = re.compile(r"(-?\d+(?:\.\d+)?)\s*(?:℃|°C|度)")
 NUMBER_PATTERN = re.compile(r"\d+(?:\.\d+)?")
 EFFICIENCY_BUDGET = {
     "max_search_rounds": 2,
@@ -76,6 +82,8 @@ FAILURE_LABELS = {
     "mcp_error": "地图工具调用失败",
     "mcp_missing": "该用地图没用",
     "unexpected_mcp": "不该用地图却用了",
+    "mcp_weather_missing": "该查天气没查",
+    "unexpected_mcp_weather": "不该查天气却查了",
     "fabricated_info": "编造未核实信息",
     "answer_contract": "回答缺必要内容",
     "forbidden_content": "出现禁止内容",
@@ -231,6 +239,7 @@ def extract_metrics(trace: list[dict] | None) -> dict:
     tool_errors = 0
     mcp_calls = 0
     mcp_evidence = 0
+    mcp_weather = 0
     mcp_errors = 0
     mcp_unavailable = 0
     mcp_attempts = 0
@@ -269,6 +278,8 @@ def extract_metrics(trace: list[dict] | None) -> dict:
             else:
                 mcp_calls += 1
                 tool_name = name[len(MCP_TOOL_PREFIX):]
+                if tool_name in MCP_WEATHER_TOOLS:
+                    mcp_weather += 1
                 if (
                     tool_name in MCP_EVIDENCE_TOOLS
                     and result.strip() not in EMPTY_MCP_HINTS
@@ -312,6 +323,7 @@ def extract_metrics(trace: list[dict] | None) -> dict:
         "tool_errors": tool_errors,
         "mcp_calls": mcp_calls,
         "mcp_evidence": mcp_evidence,
+        "mcp_weather_calls": mcp_weather,
         "mcp_errors": mcp_errors,
         "mcp_unavailable": mcp_unavailable,
         "mcp_attempts": mcp_attempts,
@@ -394,6 +406,14 @@ def _classify_failure(checks: list[dict], metrics: dict, run_error: str) -> str:
         return "mcp_missing"
     if "mcp_forbidden" in failed_names:
         return "unexpected_mcp"
+    if "mcp_weather_required" in failed_names:
+        if metrics.get("mcp_unavailable"):
+            return "mcp_unavailable"
+        if metrics.get("mcp_errors"):
+            return "mcp_error"
+        return "mcp_weather_missing"
+    if "mcp_weather_forbidden" in failed_names:
+        return "unexpected_mcp_weather"
     if any(name.startswith("真实性：") for name in failed_names):
         return "fabricated_info"
     if any(name.startswith("回答要求：") or name == "answer_non_empty" for name in failed_names):
@@ -458,6 +478,22 @@ def score_case(case: dict, answer: str, trace: list[dict] | None, error: str | N
             "mcp_forbidden",
             metrics["mcp_attempts"] == 0,
             f"地图调用 {metrics['mcp_attempts']} 次",
+        )
+
+    weather_mode = expect.get("mcp_weather", "optional")
+    if weather_mode == "required":
+        weather_calls = metrics["mcp_weather_calls"]
+        check(
+            "mcp_weather_required",
+            weather_calls >= 1,
+            f"天气工具成功调用 {weather_calls} 次",
+        )
+    elif weather_mode == "forbidden":
+        weather_calls = metrics["mcp_weather_calls"]
+        check(
+            "mcp_weather_forbidden",
+            weather_calls == 0,
+            f"天气工具调用 {weather_calls} 次",
         )
 
     text = (answer or "").strip()
@@ -586,6 +622,39 @@ def score_case(case: dict, answer: str, trace: list[dict] | None, error: str | N
                 ),
             )
 
+    # 可选：回答里的天气结论/气温必须来自历史消息或 maps_weather 工具结果（防模型编天气）
+    if expect.get("sourced_weather"):
+        temp_claims = {
+            _normalize_number(match.group(1))
+            for match in TEMP_CLAIM_PATTERN.finditer(text)
+        }
+        has_weather_word = bool(WEATHER_WORD_PATTERN.search(text))
+        if not has_weather_word and not temp_claims:
+            check("真实性：天气有来源", False, "回答没有给出任何天气信息")
+        else:
+            source_numbers: set[str] = set()
+            for message in case.get("messages") or []:
+                if isinstance(message, dict) and isinstance(message.get("content"), str):
+                    source_numbers |= _numbers_in(message["content"])
+            for event in trace or []:
+                if not isinstance(event, dict) or event.get("type") != "tool":
+                    continue
+                if not str(event.get("name") or "").endswith("maps_weather"):
+                    continue
+                result = event.get("result")
+                if isinstance(result, str):
+                    source_numbers |= _numbers_in(result)
+            unsourced = sorted(temp_claims - source_numbers)
+            check(
+                "真实性：天气有来源",
+                not unsourced,
+                (
+                    f"未找到来源的气温：{', '.join(unsourced)}"
+                    if unsourced
+                    else "天气信息均来自历史或天气工具结果"
+                ),
+            )
+
     failed = [c for c in checks if not c["passed"]]
     failure_type = None if not failed else _classify_failure(failed, metrics, run_error)
     efficiency = evaluate_efficiency(metrics, case.get("budget"))
@@ -668,10 +737,14 @@ def validate_cases(cases) -> list[str]:
             problems.append(f"{where} 的 expect.search 只能是 required/optional/forbidden")
         if expect.get("mcp", "optional") not in MCP_REQUIREMENTS:
             problems.append(f"{where} 的 expect.mcp 只能是 required/optional/forbidden")
+        if expect.get("mcp_weather", "optional") not in MCP_REQUIREMENTS:
+            problems.append(f"{where} 的 expect.mcp_weather 只能是 required/optional/forbidden")
         if "sourced_rating" in expect and not isinstance(expect["sourced_rating"], bool):
             problems.append(f"{where} 的 expect.sourced_rating 必须是布尔值")
         if "sourced_distance" in expect and not isinstance(expect["sourced_distance"], bool):
             problems.append(f"{where} 的 expect.sourced_distance 必须是布尔值")
+        if "sourced_weather" in expect and not isinstance(expect["sourced_weather"], bool):
+            problems.append(f"{where} 的 expect.sourced_weather 必须是布尔值")
         if "max_searches" in expect:
             # v1 考卷的遗留字段：允许加载但不再参与及格判定
             max_searches = expect["max_searches"]

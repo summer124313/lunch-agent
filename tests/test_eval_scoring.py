@@ -263,13 +263,13 @@ def test_empty_answer_never_passes():
 def test_frozen_eval_set_is_valid():
     version, cases = load_eval_set()
 
-    assert version == 10
+    assert version == 11
     assert validate_cases(cases) == []
     assert 15 <= len(cases) <= 25
-    assert len(cases) == 24
+    assert len(cases) == 25
     assert len({case["id"] for case in cases}) == len(cases)
     assert CASES_PATH.exists()
-    for old_version in range(1, 10):
+    for old_version in range(1, 11):
         assert CASES_PATH.with_name(f"cases_v{old_version}.json").exists()
     # v8 只在 v7 末尾追加 3 条地图考卷，前 19 条一字不改
     old_version, old_cases = load_eval_set(CASES_PATH.with_name("cases_v7.json"))
@@ -294,6 +294,16 @@ def test_frozen_eval_set_is_valid():
     assert by_id["mcp_distance_walk"]["mcp_mode"] == "real"
     assert by_id["mcp_distance_walk"]["expect"]["mcp"] == "required"
     assert by_id["mcp_distance_walk"]["expect"]["sourced_distance"] is True
+    # v11 只在 v10 末尾追加 1 条天气决策考卷，前 24 条一字不改
+    v10_version, v10_cases = load_eval_set(CASES_PATH.with_name("cases_v10.json"))
+    assert v10_version == 10
+    assert len(v10_cases) == 24
+    assert cases[: len(v10_cases)] == v10_cases
+    assert by_id["mcp_weather_rain"]["category"] == "天气决策"
+    assert by_id["mcp_weather_rain"]["mcp_mode"] == "real"
+    assert by_id["mcp_weather_rain"]["expect"]["mcp"] == "required"
+    assert by_id["mcp_weather_rain"]["expect"]["mcp_weather"] == "required"
+    assert by_id["mcp_weather_rain"]["expect"]["sourced_weather"] is True
     assert by_id["mcp_ok"]["expect"]["mcp"] == "required"
     assert by_id["mcp_ok"]["expect"]["sourced_rating"] is True
     assert by_id["mcp_down"]["mcp_mode"] == "unavailable"
@@ -535,6 +545,8 @@ def test_validate_cases_catches_problems():
     broken[9]["expect"]["mcp"] = "maybe"
     broken[10]["expect"]["sourced_rating"] = "yes"
     broken[11]["expect"]["sourced_distance"] = "true"
+    broken[12]["expect"]["sourced_weather"] = "true"
+    broken[13]["expect"]["mcp_weather"] = "sometimes"
 
     problems = "\n".join(validate_cases(broken))
     assert "id 重复" in problems
@@ -546,8 +558,10 @@ def test_validate_cases_catches_problems():
     assert "verify_if_no_search 需要非空的关键词列表" in problems
     assert "mcp_mode 只能是" in problems
     assert "expect.mcp 只能是" in problems
+    assert "expect.mcp_weather 只能是" in problems
     assert "sourced_rating 必须是布尔值" in problems
     assert "sourced_distance 必须是布尔值" in problems
+    assert "sourced_weather 必须是布尔值" in problems
 
 
 def map_event(

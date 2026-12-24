@@ -176,6 +176,7 @@ def test_injected_schemas_are_offered_after_search_tool(monkeypatch):
         ),
         ("amap__maps_search_detail", {"id": "B0I1443ZKE"}, "detail B0I1443ZKE"),
         ("amap__maps_text_search", {"keywords": "餐厅", "city": "北京"}, "text 餐厅 北京"),
+        ("amap__maps_weather", {"city": "上海"}, "weather 上海"),
     ],
 )
 def test_mcp_query_summary(name, args, expected):
@@ -209,7 +210,7 @@ def test_step_budget_blocks_third_mcp_call_and_feeds_back_tool_message(monkeypat
     assert "上限" in tool_msgs[2]["content"]
 
 
-def test_total_budget_blocks_eighth_mcp_call(monkeypatch):
+def test_total_budget_blocks_ninth_mcp_call(monkeypatch):
     toolbox = FakeToolbox([OK_TEXT])
     out = _run(
         monkeypatch,
@@ -230,21 +231,25 @@ def test_total_budget_blocks_eighth_mcp_call(monkeypatch):
                 ("amap__maps_search_detail", {"id": "D1"}),
                 ("amap__maps_search_detail", {"id": "D2"}),
             ),
+            _call_reply(
+                ("amap__maps_search_detail", {"id": "E1"}),
+                ("amap__maps_search_detail", {"id": "E2"}),
+            ),
             _final("已查到信息。"),
         ],
         toolbox,
         max_steps=8,
     )
 
-    assert len(toolbox.calls) == 7  # 默认总预算 7 次，第 8 个被拦下，没真正执行
+    assert len(toolbox.calls) == 8  # 默认总预算 8 次，第 9 个起被拦下，没真正执行
     events = _tool_events(out["trace"])
-    assert len(events) == 8
-    assert events[-1]["ok"] is False
-    assert events[-1]["error"] == "mcp_total_limit"
-    assert events[-1]["query"] == "detail D2"
+    assert len(events) == 10
+    assert [event["ok"] for event in events[-2:]] == [False, False]
+    assert [event["error"] for event in events[-2:]] == ["mcp_total_limit", "mcp_total_limit"]
+    assert events[-1]["query"] == "detail E2"
     assert "上限" in events[-1]["result"]
     # 地图预算用完后，下一轮只给 web_search（工具清单动态收回）
-    assert out["calls"][4]["tools"] == [agent.SEARCH_TOOL]
+    assert out["calls"][5]["tools"] == [agent.SEARCH_TOOL]
 
 
 def test_web_budget_exhausted_keeps_map_tools_available(monkeypatch):

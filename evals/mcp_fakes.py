@@ -42,6 +42,11 @@ FAKE_PARAMETERS = {
         },
         "required": ["keywords"],
     },
+    "maps_weather": {
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+        "required": ["city"],
+    },
 }
 
 

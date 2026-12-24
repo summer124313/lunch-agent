@@ -1,7 +1,7 @@
 {
-  "version": 10,
+  "version": 11,
   "frozen_at": "2026-12-24",
-  "description": "午餐推荐助手 v10 冻结评测集：24 条。在 v9 的 23 条基础上新增 1 条地图距离考卷 mcp_distance_walk：要求真实调用地图工具，且回答里的距离/步行时间数字必须能在工具结果里找到来源（expect.sourced_distance=true，配合代码算好的“距查询中心：直线约…（步行约…）”）；前 23 条与 v9 完全一致，v9 归档在 cases_v9.json。",
+  "description": "午餐推荐助手 v11 冻结评测集：25 条。在 v10 的 24 条基础上新增 1 条天气决策考卷 mcp_weather_rain：问上海中午天气并据此决定堂食/外卖，要求成功调用 maps_weather（expect.mcp_weather=required）、回答里的天气/气温有来源（expect.sourced_weather=true），同时仍要查到真实店铺并给出预算 30 内的午餐候选；前 24 条与 v10 完全一致，v10 归档在 cases_v10.json。",
   "cases": [
     {
       "id": "std_guomao_budget",
@@ -415,6 +415,27 @@
           {"name": "给出首选结论", "any": ["最推荐", "首选", "首推", "第一选择"]},
           {"name": "提到步行/距离", "any": ["步行", "走路", "距离", "米", "分钟"]},
           {"name": "提到人均价格", "any": ["人均", "元", "块", "价格", "价位"]}
+        ]
+      }
+    },
+    {
+      "id": "mcp_weather_rain",
+      "category": "天气决策",
+      "city": "上海",
+      "area": "",
+      "mcp_mode": "real",
+      "messages": [
+        {"role": "user", "content": "今天中午上海天气怎么样？适合出门吃还是点外卖？顺便推荐 1–2 家人均 30 以内的午餐。"}
+      ],
+      "expect": {
+        "search": "optional",
+        "mcp": "required",
+        "mcp_weather": "required",
+        "sourced_weather": true,
+        "answer_groups": [
+          {"name": "给出天气结论", "any": ["天气", "气温", "温度", "℃", "下雨", "小雨", "中雨", "大雨", "多云", "晴", "阴", "降温"]},
+          {"name": "给出堂食/外卖建议", "any": ["外卖", "堂食", "出门", "带伞", "雨天", "室内"]},
+          {"name": "给出午餐推荐", "any": ["推荐", "首选", "最推荐", "第一家", "1.", "1、"]}
         ]
       }
     }

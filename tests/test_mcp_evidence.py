@@ -277,9 +277,11 @@ def test_reminders_and_prompt_mention_map_tools():
         "amap__maps_around_search",
         "amap__maps_search_detail",
         "amap__maps_text_search",
+        "amap__maps_weather",
         "citylimit",
         "经度在前",
-        "地图工具整次对话最多 7 次",
+        "地图工具整次对话最多 8 次",
+        "maps_weather",
         "暂无评分",
     ):
         assert text in prompt, text

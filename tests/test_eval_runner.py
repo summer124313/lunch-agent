@@ -372,7 +372,7 @@ def test_main_runs_offline_with_injected_runner(tmp_path, capsys):
 
     report = json.loads(output.read_text(encoding="utf-8"))
     assert report["version"] == 2
-    assert report["cases_version"] == 10
+    assert report["cases_version"] == 11
     assert report["mcp_default"] == "real"
     assert report["summary"]["total"] == 1
     assert report["summary"]["passed"] == 1
@@ -469,6 +469,7 @@ def test_fake_toolboxes_are_offline_and_deterministic():
         "amap__maps_around_search",
         "amap__maps_search_detail",
         "amap__maps_text_search",
+        "amap__maps_weather",
     ]
     for box in (down, poison):
         schemas = box.schemas()
