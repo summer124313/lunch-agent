@@ -516,7 +516,11 @@ def _handle_login() -> None:
 def _render_login_gate() -> None:
     _left, center, _right = st.columns([1, 2, 1])
     with center:
-        st.title("🍜 午餐推荐助手")
+        st.markdown(
+            '<h1 style="white-space: nowrap; font-size: 2.05rem; font-weight: 800; '
+            'line-height: 1.3; margin: 0 0 .2rem 0; color: #2E241B;">🍜 午餐推荐助手</h1>',
+            unsafe_allow_html=True,
+        )
         st.caption("内部体验页面，请输入访问密码。")
         st.text_input(
             "访问密码",
@@ -560,8 +564,6 @@ def _reset_chat() -> None:
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
-if "city" not in st.session_state:
-    st.session_state.city = "北京"
 if "area" not in st.session_state:
     st.session_state.area = ""
 if "pending_prompt" not in st.session_state:
@@ -608,7 +610,7 @@ if missing_config:
 
 with st.sidebar:
     st.header("📍 你在哪？")
-    st.text_input("城市", key="city", placeholder="例如：北京")
+    st.text_input("城市", key="city", value="北京", placeholder="例如：北京")
     st.text_input("商圈 / 地标", key="area", placeholder="例如：国贸")
     st.caption("只填地名（如 国贸、春熙路）；菜系/口味请写进问题里，别填在这里。")
     city_now = str(st.session_state.get("city") or "").strip()
